@@ -88,6 +88,8 @@ class TvActivity : Activity() {
     private lateinit var idle: LinearLayout
     private lateinit var idleInfo: TextView
     private lateinit var idleCredits: TextView
+    /** 0.6: the start screen (sites, recent, test videos, paired devices, updates). */
+    @VisibleForTesting lateinit var home: TvHome
     private lateinit var note: TextView
     private lateinit var fullscreen: FrameLayout
     private var customView: View? = null
@@ -167,17 +169,11 @@ class TvActivity : Activity() {
                 override fun surfaceDestroyed(h: android.view.SurfaceHolder) { mirror?.setSurface(null) }
             })
         }
-        idleInfo = text("", 22f, 0xFFB0BEC5.toInt())
-        idleCredits = text("", 13f, 0xFF78909C.toInt()).apply { setPadding(dp(80), dp(40), dp(80), 0) }
-        idle = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(0xFF101820.toInt())
-            addView(text("Tab Cast TV", 56f, Color.WHITE))
-            addView(text("Waiting for the tablet", 30f, 0xFF4FC3F7.toInt()).apply { setPadding(0, dp(16), 0, dp(32)) })
-            addView(idleInfo)
-            addView(idleCredits)
-        }
+        home = TvHome(this, start, { pairing }, onOpen = { open(it) },
+            onPair = { pairing.showPin("Pair a device (on the TV)") }, onPaired = { pairedDevices() }, onUpdate = { askUpdate() })
+        idle = home.root
+        idleInfo = home.info
+        idleCredits = home.credits
         note = text("", 22f, Color.WHITE).apply {
             setBackgroundColor(0xCC000000.toInt()); setPadding(dp(20), dp(12), dp(20), dp(12)); visibility = View.GONE
         }
@@ -196,17 +192,8 @@ class TvActivity : Activity() {
         }
         updates = TvUpdates(this) { updateChanged() }
         // 0.6: always there: "Check for updates", or "Update to x.y.z" once one is known (askUpdate checks when none is).
-        updateButton = tvButton("Check for updates") { askUpdate() }
-        updateLine = text("", 18f, 0xFF4FC3F7.toInt()).apply { setPadding(0, dp(12), 0, 0); visibility = View.GONE }
-        idle.addView(updateLine)
-        idle.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(28), 0, 0)
-            addView(updateButton)
-            addView(tvButton("Pair a device") { pairing.showPin("Pair a device (on the TV)") })
-            addView(tvButton("Paired devices") { pairedDevices() })
-        })
+        updateButton = home.updateButton
+        updateLine = home.updateLine
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(web, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -652,13 +639,19 @@ class TvActivity : Activity() {
         idle.visibility = View.VISIBLE
         web.visibility = View.INVISIBLE
         updateIdleInfo()
+        idle.post { if (mode == "idle") home.focusFirst() }
     }
 
     private fun updateIdleInfo() {
         val ip = TvNet.localIpv4(this) ?: "no network"
-        val who = peer?.let { "Tablet connected: ${it.hello["name"] ?: it.remote}" } ?: "On the tablet: Cast a page or Cast a file, or Share → Cast to TV"
-        idleInfo.text = "$who\n\nPhone or computer (on the same Wi-Fi as the TV): http://$ip:${webRemote?.port ?: WebRemote.PORT}\n" +
-            "This TV: $ip · Tab Cast TV ${BuildConfig.VERSION_NAME} · ${pairing.devices().size} paired · ad blocking ${TvCatcherHost.ads.global.label}"
+        val name = peer?.let { it.hello["name"] ?: it.remote.toString() }
+        home.refresh(
+            lcd = if (name != null) "Tablet connected: $name" else "Ready",
+            next = if (name != null) "Choose a site here, or cast from the tablet" else "On the tablet: Cast a page or a file, or Share › Cast to TV · or choose a site here",
+            remote = "Remote in a browser\nhttp://$ip:${webRemote?.port ?: WebRemote.PORT}",
+            footer = "This TV: $ip · ${BuildConfig.VERSION_NAME} · ${pairing.devices().size} paired · ad blocking ${TvCatcherHost.ads.global.label}",
+            connectedName = name,
+        )
         idleCredits.text = AdBlock.ATTRIBUTION
     }
 
@@ -1116,15 +1109,6 @@ class TvActivity : Activity() {
         // The process ends when Android replaces the app: keep the film's place first.
         if (film != null) saveFilmPosition()
         updates.install()
-    }
-
-    private fun tvButton(label: String, onClick: () -> Unit) = android.widget.Button(this).apply {
-        text = label
-        textSize = 20f
-        isAllCaps = false
-        isFocusable = true
-        setOnClickListener { onClick() }
-        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12); marginEnd = dp(12) }
     }
 
     /** The web remote's view of the TV (HTTP threads): cached state, and actions posted to the main thread. */

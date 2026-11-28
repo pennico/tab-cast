@@ -1,0 +1,1 @@
+Preview: a new look. The start screen has a grey top bar with a status panel, a list on the left (Sites, Recent, Test videos, paired devices, updates) and a striped list you move through with the remote: OK opens a page, holding OK removes it. The TV player is unchanged.

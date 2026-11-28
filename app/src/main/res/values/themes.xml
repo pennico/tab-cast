@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.TabCast" parent="Theme.Material3.DayNight.NoActionBar">
+    <!-- 0.6: the look is light only (grey bars, white lists, blue selection); see shared Look.kt. -->
+    <style name="Theme.TabCast" parent="Theme.Material3.Light.NoActionBar">
         <item name="colorPrimary">@color/brand</item>
+        <item name="colorSecondary">@color/brand</item>
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:statusBarColor">@color/metal</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:textColorPrimary">@color/ink</item>
     </style>
-    <style name="Theme.TabCast.Dialog" parent="Theme.Material3.DayNight.Dialog">
+    <style name="Theme.TabCast.Dialog" parent="Theme.Material3.Light.Dialog">
         <item name="colorPrimary">@color/brand</item>
         <item name="windowNoTitle">true</item>
         <item name="android:windowMinWidthMajor">80%</item>

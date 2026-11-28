@@ -84,21 +84,23 @@ class CastSheet(private val act: BrowserActivity, private val catcher: WebCatche
                 "The page hasn't played a video yet. Press play on it first (if it says the video is unavailable, these are something else)."
             else -> "Tap Cast on the first one; the others are alternatives."
         }
-        for ((i, c) in ranked.take(10).withIndex()) list.addView(rowFor(c, i == 0), matchWrap())
+        for ((i, c) in ranked.take(10).withIndex()) list.addView(rowFor(c, i == 0, i), matchWrap())
         buildYt()
     }
 
-    private fun rowFor(c: Candidate, best: Boolean): View {
-        val sub = act.attrColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
+    private fun rowFor(c: Candidate, best: Boolean, index: Int): View {
+        val sub = dk.pennico.tabcast.look.Look.DIM
         val col = act.column(0) {
-            if (best) addView(if (c.fromPlaying || c.via == "yt-dlp") act.text("Best match", 12f, true, act.attrColor(androidx.appcompat.R.attr.colorPrimary))
-                else act.text("Nothing is playing on the page: this may be an ad, a preview or another video", 12f, true, 0xFFE0A84A.toInt()))
+            if (best) addView(if (c.fromPlaying || c.via == "yt-dlp") act.text("BEST MATCH", 11f, true, dk.pennico.tabcast.look.Look.SEL_LINE)
+                else act.text("Nothing is playing on the page: this may be an ad, a preview or another video", 12f, true, dk.pennico.tabcast.look.Look.WARN))
             if (c.via == "yt-dlp") addView(act.text("found by yt-dlp" + (c.title?.let { ": $it" } ?: ""), 12f, false, sub))
             addView(act.text(c.describe(), 15f))
             addView(act.text(Urls.path(c.url).takeLast(60), 12f, false, sub))
         }
         val row = act.row {
-            setPadding(0, act.dp(10), 0, act.dp(10))
+            // 0.6: a striped list, as everywhere.
+            background = dk.pennico.tabcast.look.Look.row(act, index)
+            setPadding(act.dp(12), act.dp(10), act.dp(8), act.dp(10))
             addView(col, weight1())
             addView(act.button("Cast", outlined = !best) { cast(c) })
         }

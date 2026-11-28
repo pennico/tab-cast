@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0-dev3 (2026-11-28, preview of both apps): the new look
+
+1. **One look for both apps** (`shared/…/look/Look.kt`: own colours and gradients drawn in code, the system font, no
+   images): brushed-grey bars, round glossy transport buttons, a green-grey status panel ("LCD"), a blue-grey
+   sidebar with small grey capitals, striped lists with a blue selection, slim bottom bars. Light only.
+2. **Tablet: a new main window.** Toolbar: −30 · −10 · play/pause · +10 · +30, the LCD (what plays on the TV, where,
+   its state; tap the time line to jump; idle: the page and "Ready to cast to …"), the TV's volume. Sidebar: Cast
+   (This page, A file, The tablet's screen), TVs (tap one to cast to it from now on, hold it for the TV list), More
+   (Tab Cast TV remote, Ad blocking, Settings, Log, Check for updates). The address row has the Cast button (blue
+   once the page played a video). Bottom bar: Remote…, Stop, status, + Add to start page. In a narrow window
+   (portrait) the sidebar folds away behind a button. The buttons work for a direct cast, a page or file on Tab Cast
+   TV and mirroring. The start page, the Cast list and the remote screen use the look too.
+3. **Tab Cast TV: a new start screen.** Top bar with the LCD (Ready / Tablet connected) and the web remote's address;
+   sidebar Watch (Sites, Recent, Test videos), Paired devices (select one to remove it), Pair a device…, Check for
+   updates; a striped list the D-pad moves through (OK opens, hold OK removes from Sites or Recent). The player, the
+   mirror view and the web remote are unchanged.
+
 ## 0.6.0-dev2 (2026-11-28, preview of both apps): sound sooner, "Check for updates" everywhere
 
 1. **A mirrored screen's sound and picture come out ~0.1 s sooner.** The TV's sound buffer (0.1 s) filled after a

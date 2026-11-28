@@ -51,7 +51,10 @@ fun Context.text(s: CharSequence, size: Float = 16f, bold: Boolean = false, colo
     setTextIsSelectable(false)
 }
 
-fun Context.header(s: String): TextView = text(s, 14f, true, attrColor(androidx.appcompat.R.attr.colorPrimary)).apply {
+/** 0.6: section headings are small grey capitals (the look's sidebar headings). */
+fun Context.header(s: String): TextView = text(s, 12f, true, dk.pennico.tabcast.look.Look.SIDE_HEAD).apply {
+    isAllCaps = true
+    letterSpacing = 0.06f
     setPadding(0, dp(20), 0, dp(6))
 }
 
@@ -60,6 +63,15 @@ fun Context.button(label: String, outlined: Boolean = false, onClick: () -> Unit
     return MaterialButton(this, null, style).apply {
         text = label
         isAllCaps = false
+        // 0.6: the look's glossy pills (filled = blue main action, outlined = grey).
+        background = dk.pennico.tabcast.look.Look.pill(context, blue = !outlined)
+        backgroundTintList = null
+        setTextColor(dk.pennico.tabcast.look.Look.buttonText(blue = !outlined))
+        strokeWidth = 0
+        rippleColor = null
+        insetTop = 0; insetBottom = 0
+        minHeight = dp(40); minimumHeight = dp(40)
+        stateListAnimator = null
         setOnClickListener { onClick() }
     }
 }
@@ -70,7 +82,7 @@ fun Context.iconButton(@DrawableRes icon: Int, desc: String, sizeDp: Int = 48, o
     val tv = TypedValue()
     context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, tv, true)
     setBackgroundResource(tv.resourceId)
-    imageTintList = ColorStateList.valueOf(attrColor(com.google.android.material.R.attr.colorOnSurface))
+    imageTintList = ColorStateList.valueOf(dk.pennico.tabcast.look.Look.GLYPH)
     minimumWidth = dp(sizeDp); minimumHeight = dp(sizeDp)
     layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
     setOnClickListener { onClick() }

@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="brand">#3D7BD9</color>
+    <color name="brand">#3C6FB8</color>
     <color name="icon_bg">#1F3F73</color>
+    <color name="metal">#DEDEDE</color>
+    <color name="ink">#15171A</color>
 </resources>

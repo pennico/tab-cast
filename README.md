@@ -103,8 +103,13 @@ The TV, the tablet and any phone using the web remote must be on the same Wi-Fi.
    side at once (state, relay, service, notification) and tells the TV on its own thread (4 s limit, then the
    connection is dropped); a cast still on its way can't restart the TV afterwards. If the app was killed while
    casting, the next start (or the notification's Stop) offers to stop what is still playing.
-7. **Start page**: your sites as tiles (⋯ to rename/move/remove, ⋮ → "Add this page to the start page"), recent
-   casts with "Cast again", public test pages folded away; `core/StartPage.kt`, screenshots with `jstest/shot.mjs`.
+7. **Start page**: your sites as a striped list (⋯ to rename/move/remove; "+ Add to start page" in the bottom bar),
+   recent casts with "Cast again", public test pages folded away; `core/StartPage.kt`, screenshots with `jstest/shot.mjs`.
+8. **The look (0.6)**: one set of colours and drawables for both apps in `shared/…/look/Look.kt` (grey bars, round
+   glossy transport buttons, the green-grey LCD, a sidebar, striped lists, blue selection; drawn in code, no images).
+   The tablet's main window is toolbar (transport, LCD, TV volume) + sidebar (Cast · TVs · More) + the page + bottom
+   bar (`ui/BrowserActivity.kt`, `ui/LookViews.kt`); the TV's start screen is `tv/TvHome.kt`. `LookShotsTest` and
+   `TvHomeTest` draw them to `app|tv/build/look-shots/*.png` (Robolectric native graphics).
 
 Robustness on a 2 GB tablet: the request hook never touches the WebView (it runs on Chromium's network threads,
 also for service workers); if Android kills the page's renderer for memory, the browser reopens the page instead of

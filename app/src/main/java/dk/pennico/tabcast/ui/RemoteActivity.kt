@@ -32,49 +32,58 @@ class RemoteActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = text("", 20f, true)
-        status = text("", 14f)
-        error = text("", 14f, false, 0xFFE57373.toInt())
+        // 0.6: title and status sit in the look's LCD panel.
+        title = text("", 20f, true, dk.pennico.tabcast.look.Look.LCD_INK).apply { gravity = Gravity.CENTER }
+        status = text("", 14f, false, dk.pennico.tabcast.look.Look.LCD_DIM).apply { gravity = Gravity.CENTER }
+        error = text("", 14f, false, dk.pennico.tabcast.look.Look.WARN)
         retry = button("Try again through the tablet (relay)", outlined = true) {
             lifecycleScope.launch { CastManager.retryViaRelay()?.let { info("Couldn't cast", it) } }
         }
         seek = Slider(this).apply {
             valueFrom = 0f; valueTo = 1f; value = 0f
             setLabelFormatter { fmtTime(it.toDouble()) }
+            lcdSlider(this)
             addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
                 override fun onStartTrackingTouch(s: Slider) { dragging = true }
                 override fun onStopTrackingTouch(s: Slider) { dragging = false; CastManager.seekTo(s.value.toDouble()) }
             })
         }
-        times = text("0:00 / 0:00", 14f).apply { gravity = Gravity.CENTER }
+        times = text("0:00 / 0:00", 14f, false, dk.pennico.tabcast.look.Look.LCD_INK).apply { gravity = Gravity.CENTER }
         volume = Slider(this).apply {
             valueFrom = 0f; valueTo = 100f; stepSize = 1f
+            isTickVisible = false
             addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
                 override fun onStartTrackingTouch(s: Slider) {}
                 override fun onStopTrackingTouch(s: Slider) { CastManager.setVolume(s.value / 100.0) }
             })
         }
-        play = iconButton(R.drawable.ic_play, "Play/pause", 72) { CastManager.togglePlay() }
-        val root = column(24) {
-            addView(title)
-            addView(status)
-            addView(error)
-            addView(retry, wrap())
+        play = roundIconButton(R.drawable.ic_play, "Play/pause", 72) { CastManager.togglePlay() }
+        val lcdBox = column(12) {
+            background = dk.pennico.tabcast.look.Look.lcd(context)
+            addView(title, matchWrap())
+            addView(status, matchWrap())
             addView(seek, matchWrap())
             addView(times, matchWrap())
+        }
+        val root = column(24) {
+            addView(lcdBox, matchWrap())
+            addView(error)
+            addView(retry, wrap())
             addView(row {
                 gravity = Gravity.CENTER
-                addView(button("−30", outlined = true) { CastManager.seekBy(-30.0) })
-                addView(button("−10", outlined = true) { CastManager.seekBy(-10.0) })
-                addView(play)
-                addView(button("+10", outlined = true) { CastManager.seekBy(10.0) })
-                addView(button("+30", outlined = true) { CastManager.seekBy(30.0) })
+                setPadding(0, dp(16), 0, dp(8))
+                fun gap(v: View) = addView(v, (v.layoutParams as android.widget.LinearLayout.LayoutParams).apply { marginStart = dp(8); marginEnd = dp(8) })
+                gap(roundButton("−30", "Back 30 seconds", 48) { CastManager.seekBy(-30.0) })
+                gap(roundButton("−10", "Back 10 seconds", 56) { CastManager.seekBy(-10.0) })
+                gap(play)
+                gap(roundButton("+10", "Forward 10 seconds", 56) { CastManager.seekBy(10.0) })
+                gap(roundButton("+30", "Forward 30 seconds", 48) { CastManager.seekBy(30.0) })
             }, matchWrap())
             addView(header("TV volume (the tablet's volume keys work too)"))
             addView(volume, matchWrap())
             addView(row {
                 gravity = Gravity.CENTER
-                addView(button("Stop") { CastManager.stop(); finish() })
+                addView(button("Stop") { CastManager.stop(); finish() }, wrap().apply { marginEnd = dp(12) })
                 addView(button("Disconnect", outlined = true) { CastManager.disconnect(); finish() })
             }, matchWrap())
         }
@@ -113,4 +122,14 @@ class RemoteActivity : AppCompatActivity() {
             }
         }
     }
+}
+
+/** 0.6: a slider drawn like the LCD's progress line (dark fill, light track, dark knob). */
+private fun lcdSlider(s: Slider) {
+    val L = dk.pennico.tabcast.look.Look
+    s.trackActiveTintList = android.content.res.ColorStateList.valueOf(L.LCD_FILL_BOTTOM)
+    s.trackInactiveTintList = android.content.res.ColorStateList.valueOf(0x99FFFFFF.toInt())
+    s.thumbTintList = android.content.res.ColorStateList.valueOf(L.LCD_INK)
+    s.haloTintList = android.content.res.ColorStateList.valueOf(0x331F2118)
+    s.isTickVisible = false
 }

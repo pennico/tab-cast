@@ -1,0 +1,1 @@
+Preview: a new look. A grey toolbar with round play buttons, a status panel that shows what is on the TV (tap the time line to jump) and the TV volume; a list on the left with what to cast, your TVs (tap one to cast to it) and settings; a striped start page and Cast list. In portrait the list on the left folds away behind its button.

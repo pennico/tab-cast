@@ -33,7 +33,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.Bookmark
@@ -41,7 +40,11 @@ import dk.pennico.tabcast.R
 import dk.pennico.tabcast.core.StartPage
 import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.cast.CastManager
+import dk.pennico.tabcast.cast.Conn
 import dk.pennico.tabcast.cast.Play
+import dk.pennico.tabcast.link.Wire
+import dk.pennico.tabcast.mirror.MirrorService
+import dk.pennico.tabcast.tvlink.TvLink
 import dk.pennico.tabcast.core.Classify
 import dk.pennico.tabcast.core.Urls
 import dk.pennico.tabcast.web.WebCatcher
@@ -67,10 +70,19 @@ class BrowserActivity : AppCompatActivity() {
     private lateinit var catcher: WebCatcher
     private lateinit var urlBar: EditText
     private lateinit var progress: LinearProgressIndicator
-    private lateinit var fab: ExtendedFloatingActionButton
-    private lateinit var mini: LinearLayout
-    private lateinit var miniTitle: TextView
-    private lateinit var miniPlay: android.widget.ImageButton
+    // 0.6 look: the toolbar (transport, LCD, volume), the sidebar, the address row and the bottom bar.
+    private lateinit var castButton: android.widget.Button
+    private lateinit var lcd: Lcd
+    private lateinit var playBtn: android.widget.ImageButton
+    private val transport = ArrayList<View>()
+    private lateinit var volume: Track
+    private lateinit var sidebar: android.widget.ScrollView
+    private lateinit var sideList: LinearLayout
+    private lateinit var sideToggle: View
+    private lateinit var bottomStatus: TextView
+    private lateinit var remoteBtn: View
+    private lateinit var stopBtn: View
+    private var pageProgress = 100
     private lateinit var fullscreen: FrameLayout
     private var customView: View? = null
     private var customCb: WebChromeClient.CustomViewCallback? = null
@@ -85,6 +97,7 @@ class BrowserActivity : AppCompatActivity() {
         catcher.setup()
         catcher.onChange = { refreshFab(); sheet?.refresh() }
         refreshFab()
+        refreshSidebar()
         web.webViewClient = Client()
         web.webChromeClient = Chrome()
         web.setDownloadListener { url, _, _, mime, _ ->
@@ -111,16 +124,8 @@ class BrowserActivity : AppCompatActivity() {
         if (savedInstanceState == null) CastFlow.offerStopLeftover(this)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                CastManager.state.collect { s ->
-                    mini.visibility = if (s.active) View.VISIBLE else View.GONE
-                    miniTitle.text = buildString {
-                        append(s.title ?: "Playing on TV")
-                        append("  ·  ").append(s.device?.name ?: "")
-                        if (s.playback == Play.BUFFERING) append("  ·  loading…")
-                        if (s.error != null) append("  ·  ⚠ ").append(s.error)
-                    }
-                    miniPlay.setImageResource(if (s.playback == Play.PLAYING) R.drawable.ic_pause else R.drawable.ic_play)
-                }
+                kotlinx.coroutines.flow.combine(CastManager.state, TvLink.state, MirrorService.state) { _, _, _ -> }
+                    .collect { renderBars() }
             }
         }
         if (TabCastApp.devices.all().isEmpty()) {
@@ -160,78 +165,334 @@ class BrowserActivity : AppCompatActivity() {
         super.onResume()
         if (resumedOnce && !webDead && web.url == "about:blank" && startToken.isNotEmpty()) home() // fresh recents / TV state
         resumedOnce = true
+        refreshSidebar() // TVs added or changed meanwhile
+        renderBars()
     }
 
     private fun buildUi() {
-        val bar = row {
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            addView(iconButton(R.drawable.ic_home, "Home") { home() })
-            urlBar = EditText(this@BrowserActivity).apply {
-                hint = "Address or search"
-                isSingleLine = true
-                textSize = 15f
-                imeOptions = EditorInfo.IME_ACTION_GO
-                inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
-                setSelectAllOnFocus(true)
-                setOnEditorActionListener { _, a, ev ->
-                    if (a == EditorInfo.IME_ACTION_GO || ev?.keyCode == KeyEvent.KEYCODE_ENTER) {
-                        go(toUrl(text.toString())); hideKeyboard(); true
-                    } else false
-                }
+        // The toolbar: round transport buttons, the LCD, the TV's volume.
+        playBtn = roundIconButton(R.drawable.ic_play, "Play/pause", 56) { toggle() }
+        val back30 = roundButton("−30", "Back 30 seconds", 40) { seekBy(-30.0) }
+        val fwd30 = roundButton("+30", "Forward 30 seconds", 40) { seekBy(30.0) }
+        val tr = row {
+            addView(back30)
+            addView(roundButton("−10", "Back 10 seconds", 44) { seekBy(-10.0) })
+            addView(playBtn)
+            addView(roundButton("+10", "Forward 10 seconds", 44) { seekBy(10.0) })
+            addView(fwd30)
+            for (i in 0 until childCount) {
+                transport += getChildAt(i)
+                (getChildAt(i).layoutParams as LinearLayout.LayoutParams).marginEnd = dp(7)
             }
-            addView(urlBar, weight1())
-            addView(iconButton(R.drawable.ic_refresh, "Reload") { web.reload() })
-            lateinit var more: View
-            more = iconButton(R.drawable.ic_more, "Menu") { menu(more) }
+        }
+        lcd = Lcd(this).apply {
+            setOnClickListener { openRemoteForTv() }
+            track.onSeek = { f -> seekTo(f) }
+        }
+        volume = Track(this, knob = false, lcd = false)
+        val volDown = roundButton("−", "TV volume down", 34) { vol(-1) }.apply { textSize = 17f }
+        val volUp = roundButton("+", "TV volume up", 34) { vol(1) }.apply { textSize = 17f }
+        transport += listOf(volDown, volUp, volume)
+        val wide = resources.configuration.screenWidthDp >= 900
+        if (!wide) { back30.visibility = View.GONE; fwd30.visibility = View.GONE }
+        val toolbar = row {
+            background = dk.pennico.tabcast.look.Look.metal(context)
+            setPadding(dp(14), dp(6), dp(14), dp(7))
+            addView(tr)
+            addView(lcd, LinearLayout.LayoutParams(0, dp(62), 1f).apply { marginStart = dp(8); marginEnd = dp(14) })
+            addView(volDown)
+            addView(volume, LinearLayout.LayoutParams(dp(if (wide) 70 else 48), dp(14)).apply { marginStart = dp(6); marginEnd = dp(6) })
+            addView(volUp)
+        }
+        progress = LinearProgressIndicator(this).apply {
+            isIndeterminate = false; max = 100; visibility = View.INVISIBLE
+            setIndicatorColor(dk.pennico.tabcast.look.Look.SEL_BOTTOM)
+            trackColor = android.graphics.Color.TRANSPARENT
+        }
+
+        // The address row above the page.
+        urlBar = EditText(this@BrowserActivity).apply {
+            hint = "Address or search"
+            isSingleLine = true
+            textSize = 15f
+            imeOptions = EditorInfo.IME_ACTION_GO
+            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setSelectAllOnFocus(true)
+            background = dk.pennico.tabcast.look.Look.field(context)
+            setPadding(dp(14), 0, dp(14), 0)
+            setTextColor(dk.pennico.tabcast.look.Look.INK)
+            setHintTextColor(dk.pennico.tabcast.look.Look.OFF)
+            setOnEditorActionListener { _, a, ev ->
+                if (a == EditorInfo.IME_ACTION_GO || ev?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    go(toUrl(text.toString())); hideKeyboard(); true
+                } else false
+            }
+        }
+        castButton = pillButton("Cast") { openSheet() }.apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_cast, 0, 0, 0)
+            compoundDrawablePadding = dp(6)
+            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
+        }
+        lateinit var more: View
+        sideToggle = squareIcon(R.drawable.ic_sidebar, "Show or hide the list on the left") { toggleSidebar() }
+        val address = row {
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = android.graphics.drawable.LayerDrawable(arrayOf(
+                android.graphics.drawable.ColorDrawable(dk.pennico.tabcast.look.Look.GRID_LINE),
+                android.graphics.drawable.ColorDrawable(dk.pennico.tabcast.look.Look.PANEL))).apply { setLayerInset(1, 0, 0, 0, dp(1)) }
+            addView(sideToggle)
+            addView(squareIcon(R.drawable.ic_home, "Start page") { home() })
+            addView(urlBar, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(6) })
+            addView(squareIcon(R.drawable.ic_refresh, "Reload") { web.reload() })
+            more = squareIcon(R.drawable.ic_more, "Menu") { menu(more) }
             addView(more)
+            addView(castButton)
         }
-        progress = LinearProgressIndicator(this).apply { isIndeterminate = false; max = 100; visibility = View.GONE }
-        miniTitle = text("", 14f).apply { maxLines = 2 }
-        miniPlay = iconButton(R.drawable.ic_play, "Play/pause") { CastManager.togglePlay() }
-        mini = row {
-            setPadding(dp(12), dp(4), dp(4), dp(4))
-            setBackgroundColor(attrColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
-            addView(iconButton(R.drawable.ic_cast, "Remote") { openRemote() })
-            addView(miniTitle, weight1())
-            addView(iconButton(R.drawable.ic_replay10, "Back 10 seconds") { CastManager.seekBy(-10.0) })
-            addView(miniPlay)
-            addView(iconButton(R.drawable.ic_stop, "Stop") { CastManager.stop() })
-            setOnClickListener { openRemote() }
-            visibility = View.GONE
+
+        // The sidebar: what to cast, the TVs, the rest.
+        sideList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, dp(12)) }
+        sidebar = android.widget.ScrollView(this).apply {
+            background = dk.pennico.tabcast.look.Look.sidebar(context)
+            addView(sideList)
+            visibility = if (wide) View.VISIBLE else View.GONE
         }
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(address, matchWrap())
+            addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        val middle = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(sidebar, LinearLayout.LayoutParams(dp(210), ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(page, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        }
+
+        // The bottom bar.
+        bottomStatus = text("", 12f, false, 0xFF33373C.toInt()).apply {
+            gravity = Gravity.CENTER; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        remoteBtn = squareButton("Remote…") { openRemoteForTv() }
+        stopBtn = squareButton("Stop") { stopTv() }
+        val bottom = row {
+            background = dk.pennico.tabcast.look.Look.metalUp(context)
+            setPadding(dp(10), dp(4), dp(2), dp(4))
+            addView(remoteBtn)
+            addView(stopBtn)
+            addView(bottomStatus, weight1())
+            addView(squareButton("+ Add to start page") { web.url?.takeIf { Urls.isHttp(it) }?.let { addSite(it) } ?: addSite(null) })
+        }
+
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(bar, matchWrap())
+            addView(toolbar, matchWrap())
             addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
-            addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(mini, matchWrap())
-        }
-        fab = ExtendedFloatingActionButton(this).apply {
-            text = "Cast"
-            setIconResource(R.drawable.ic_cast)
-            isAllCaps = false
-            setOnClickListener { openSheet() }
+            addView(middle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(bottom, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
         }
         fullscreen = FrameLayout(this).apply { visibility = View.GONE; setBackgroundColor(0xFF000000.toInt()) }
         val root = FrameLayout(this).apply {
             addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            addView(fab, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
-                setMargins(dp(16), dp(16), dp(16), dp(72))
-            })
             addView(fullscreen, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         setContentView(root)
     }
 
+    private fun toggleSidebar() {
+        sidebar.visibility = if (sidebar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    }
+
+    /** In a narrow window (portrait) the sidebar is folded away again after a choice. */
+    private fun sideChosen(block: () -> Unit) {
+        if (resources.configuration.screenWidthDp < 900) sidebar.visibility = View.GONE
+        block()
+    }
+
+    /** The sidebar's items: what to cast, the TVs (tap = cast to that one), settings and the rest. */
+    private fun refreshSidebar() {
+        if (!::sideList.isInitialized) return
+        val l = sideList
+        l.removeAllViews()
+        l.addView(sideHeader("Cast"))
+        l.addView(sideItem("This page", selected = true) { sideChosen { } })
+        l.addView(sideItem("A file") { sideChosen { startActivity(Intent(this, FilesActivity::class.java)) } })
+        l.addView(sideItem("The tablet's screen") { sideChosen { startActivity(Intent(this, MirrorActivity::class.java)) } })
+        l.addView(sideHeader("TVs"))
+        val def = CastFlow.defaultDevice()
+        for (d in TabCastApp.devices.all()) {
+            val on = d.key == def?.key
+            l.addView(sideItem(d.name, dot = if (on) dk.pennico.tabcast.look.Look.OK else dk.pennico.tabcast.look.Look.IDLE) {
+                if (!on) {
+                    TabCastApp.prefs.defaultDevice = d.key
+                    Toast.makeText(this, "Casting to ${d.name} from now on", Toast.LENGTH_SHORT).show()
+                    refreshSidebar(); renderBars()
+                }
+            }.apply {
+                setOnLongClickListener { startActivity(Intent(this@BrowserActivity, DevicesActivity::class.java)); true }
+            })
+        }
+        l.addView(sideItem(if (def == null) "Set up your TV…" else "Add or change TVs…", dim = def != null) {
+            sideChosen { startActivity(Intent(this, DevicesActivity::class.java)) }
+        })
+        l.addView(sideHeader("More"))
+        l.addView(sideItem("Tab Cast TV remote") { sideChosen { TvFlow.remote(this) } })
+        l.addView(sideItem("Ad blocking") {
+            sideChosen { web.url?.takeIf { Urls.isHttp(it) }?.let { adsForSite(it) } ?: startActivity(Intent(this, SettingsActivity::class.java)) }
+        })
+        l.addView(sideItem("Settings") { sideChosen { startActivity(Intent(this, SettingsActivity::class.java)) } })
+        l.addView(sideItem("Log") { sideChosen { startActivity(Intent(this, LogActivity::class.java)) } })
+        l.addView(sideItem("Check for updates") {
+            sideChosen {
+                startActivity(Intent(this, SettingsActivity::class.java)
+                    .putExtra(SettingsActivity.EXTRA_UPDATES, true).putExtra(SettingsActivity.EXTRA_CHECK, true))
+            }
+        })
+    }
+
+    /** What the TV is doing now, as far as the tablet knows. */
+    private enum class OnTv { CAST, MIRROR, LINK, NONE }
+
+    private fun onTv(): OnTv = when {
+        CastManager.state.value.active -> OnTv.CAST
+        MirrorService.state.value.running -> OnTv.MIRROR
+        TvLink.session -> OnTv.LINK
+        else -> OnTv.NONE
+    }
+
+    /** The toolbar's LCD, buttons and volume, and the bottom bar, from the cast/link/mirror states and the page. */
+    private fun renderBars() {
+        if (!::lcd.isInitialized) return
+        val c = CastManager.state.value
+        val l = TvLink.state.value
+        val m = MirrorService.state.value
+        val what = onTv()
+        when (what) {
+            OnTv.CAST -> {
+                val st = when (c.conn) {
+                    Conn.CONNECTING -> "connecting…"; Conn.RECONNECTING -> "reconnecting…"; Conn.FAILED -> "can't reach the TV"
+                    Conn.IDLE -> "not connected"; Conn.CONNECTED -> when (c.playback) {
+                        Play.PLAYING -> "playing"; Play.PAUSED -> "paused"; Play.BUFFERING -> "loading…"; Play.IDLE -> "ready"
+                    }
+                }
+                val sub = listOfNotNull("Playing on ${c.device?.name ?: "the TV"}", st, c.note, c.error?.let { "⚠ $it" }).joinToString(" · ")
+                lcd.show(c.title ?: "On the TV", sub, c.time, c.duration, live = c.media?.live == true)
+                volume.fraction = c.volume.toFloat()
+                playBtn.setImageResource(if (c.playback == Play.PLAYING) R.drawable.ic_pause else R.drawable.ic_play)
+            }
+            OnTv.MIRROR -> lcd.show("Mirroring the tablet's screen",
+                "On ${m.tv ?: "the TV"}" + (if (m.fps > 0) " · %.0f fps".format(java.util.Locale.ROOT, m.fps) else ""))
+            OnTv.LINK -> {
+                val mode = when {
+                    l.reconnecting -> "reconnecting…"
+                    l.film -> if (l.playing) "playing the file" else "file paused"
+                    else -> when (l.mode) {
+                        "player" -> if (l.playing) "playing in the TV's player" else "paused"
+                        "inpage" -> "the page's own player"
+                        "mirror" -> "mirroring"
+                        "page" -> "page open"
+                        else -> "ready"
+                    }
+                }
+                lcd.show(l.title?.takeIf { it.isNotBlank() } ?: "A page on the TV", "On ${l.tvName ?: "Tab Cast TV"} · $mode", l.pos, l.dur)
+                l.volume?.let { volume.fraction = it.toFloat() }
+                playBtn.setImageResource(if (l.playing) R.drawable.ic_pause else R.drawable.ic_play)
+            }
+            OnTv.NONE -> {
+                val url = if (webDead) null else web.url?.takeIf { Urls.isHttp(it) }
+                val tv = CastFlow.defaultDevice()
+                val title = url?.let { web.title?.takeIf { t -> t.isNotBlank() && t != it } ?: Urls.host(it).removePrefix("www.") } ?: "Tab Cast"
+                val sub = when {
+                    url != null && pageProgress < 100 -> "Loading ${Urls.host(url).removePrefix("www.")}… $pageProgress %"
+                    tv != null -> "Ready to cast to ${tv.name}"
+                    else -> "No TV set up yet: TVs › Set up your TV"
+                }
+                lcd.show(title, sub)
+                playBtn.setImageResource(R.drawable.ic_play)
+            }
+        }
+        val active = what != OnTv.NONE
+        val controls = what == OnTv.CAST || what == OnTv.LINK
+        for (v in transport) { v.isEnabled = controls; v.alpha = if (controls) 1f else 0.45f }
+        if (what == OnTv.CAST) volume.isEnabled = controls && c.canVolume
+        remoteBtn.isEnabled = active
+        stopBtn.isEnabled = active
+        lcd.isClickable = active
+        bottomStatus.text = buildString {
+            append("Tab Cast ").append(dk.pennico.tabcast.BuildConfig.VERSION_NAME)
+            CastFlow.defaultDevice()?.let { append(" · to ").append(it.name) }
+            if (what == OnTv.CAST && c.relayed) append(" · through the tablet (${CastManager.relay.bytesServed.get() / 1_048_576} MB)")
+            if (what == OnTv.LINK && l.pending > 0) append(" · ${l.pending} waiting")
+            if (what == OnTv.MIRROR && m.kbps > 0) append(" · ${m.kbps} kbit/s")
+        }
+    }
+
+    private fun toggle() = when (onTv()) {
+        OnTv.CAST -> CastManager.togglePlay()
+        OnTv.LINK -> TvLink.command(if (TvLink.state.value.playing) Wire.Cmd.PAUSE else Wire.Cmd.PLAY)
+        else -> Unit
+    }
+
+    private fun seekBy(d: Double) {
+        when (onTv()) {
+            OnTv.CAST -> CastManager.seekBy(d)
+            OnTv.LINK -> {
+                // Absolute when the position is known (safe to send again after a reconnect), as the TV remote does.
+                val s = TvLink.state.value
+                val p = s.pos
+                if (p == null) TvLink.cmd(Wire.Cmd.SEEK_BY, d.toInt())
+                else TvLink.command(Wire.Cmd.SEEK, (p + d).coerceIn(0.0, s.dur?.takeIf { it > 0 }?.let { it - 1 } ?: Double.MAX_VALUE))
+            }
+            else -> Unit
+        }
+    }
+
+    private fun seekTo(f: Float) {
+        when (onTv()) {
+            OnTv.CAST -> CastManager.state.value.duration.takeIf { it > 0 }?.let { CastManager.seekTo(it * f) }
+            OnTv.LINK -> TvLink.state.value.dur?.takeIf { it > 0 }?.let { TvLink.command(Wire.Cmd.SEEK, it * f) }
+            else -> Unit
+        }
+    }
+
+    private fun vol(step: Int) {
+        when (onTv()) {
+            OnTv.CAST -> CastManager.setVolume((CastManager.state.value.volume + 0.1 * step).coerceIn(0.0, 1.0))
+            OnTv.LINK -> TvLink.command(Wire.Cmd.VOLUME_BY, step)
+            else -> Unit
+        }
+    }
+
+    private fun stopTv() {
+        when (onTv()) {
+            OnTv.CAST -> CastManager.stop()
+            OnTv.MIRROR -> MirrorService.stop(this)
+            OnTv.LINK -> TvLink.cmd(Wire.Cmd.CLOSE)
+            OnTv.NONE -> Unit
+        }
+    }
+
+    private fun openRemoteForTv() {
+        when (onTv()) {
+            OnTv.CAST -> openRemote()
+            OnTv.MIRROR -> startActivity(Intent(this, MirrorActivity::class.java))
+            OnTv.LINK -> TvFlow.remote(this)
+            OnTv.NONE -> Unit
+        }
+    }
+
+    /** The Cast button: blue once the page has played something (or yt-dlp is looking). */
     private fun refreshFab() {
         val s = catcher.session
         val n = s.count()
-        fab.text = if (n > 0) "Cast ($n)" else "Cast"
-        val hot = n > 0 && s.ranked().firstOrNull()?.fromPlaying == true
         val yt = catcher.yt?.takeIf { it.running }
-        if (yt != null) fab.text = if (n > 0) "Cast ($n) · yt-dlp…" else "Cast · yt-dlp…"
-        fab.alpha = if (n > 0 || s.mseSeen || yt != null) 1f else 0.6f
-        if (hot || yt != null) fab.extend() else if (n == 0) fab.shrink() else fab.extend()
+        castButton.text = when {
+            yt != null && n > 0 -> "Cast ($n) · yt-dlp…"
+            yt != null -> "Cast · yt-dlp…"
+            n > 0 -> "Cast ($n)"
+            else -> "Cast"
+        }
+        val hot = n > 0 || s.mseSeen || yt != null
+        castButton.stylePill(blue = hot)
+        castButton.compoundDrawablesRelative[0]?.mutate()?.setTint(if (hot) dk.pennico.tabcast.look.Look.SEL_INK else dk.pennico.tabcast.look.Look.GLYPH)
     }
 
     fun openSheet() {
@@ -465,10 +726,14 @@ class BrowserActivity : AppCompatActivity() {
             catcher.newPage(url)
             if (Urls.isHttp(url)) urlBar.setText(url)
             progress.visibility = View.VISIBLE
+            pageProgress = 0
+            renderBars()
         }
 
         override fun onPageFinished(view: WebView, url: String) {
-            progress.visibility = View.GONE
+            progress.visibility = View.INVISIBLE
+            pageProgress = 100
+            renderBars()
             if (Urls.isHttp(url)) {
                 TabCastApp.prefs.lastUrl = url
                 TabCastApp.prefs.lastTitle = view.title
@@ -498,8 +763,12 @@ class BrowserActivity : AppCompatActivity() {
     private inner class Chrome : WebChromeClient() {
         override fun onProgressChanged(view: WebView, p: Int) {
             progress.setProgressCompat(p, true)
-            progress.visibility = if (p < 100) View.VISIBLE else View.GONE
+            progress.visibility = if (p < 100) View.VISIBLE else View.INVISIBLE
+            pageProgress = p
+            renderBars()
         }
+
+        override fun onReceivedTitle(view: WebView, title: String?) = renderBars()
 
         override fun onShowCustomView(view: View, callback: CustomViewCallback) {
             customView?.let { exitFullscreen() }

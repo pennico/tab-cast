@@ -8,11 +8,11 @@ import java.util.Locale
 /**
  * The browser's start page (v0.1.1): the user's sites as large tiles, recent casts with "Cast again",
  * the test pages folded away. Plain HTML + CSS, no scripts, nothing loaded from the network except recent-cast
- * thumbnails. Follows the app's light/dark theme through prefers-color-scheme (the WebView follows the app theme).
+ * thumbnails. 0.6: the app's look (light only): grey gradient buttons, striped lists with a blue selection, the LCD strip.
  *
  * Actions are `tabcast://<action>?...&k=<token>` links that BrowserActivity handles; the per-render [Model.token]
- * means no other page can trigger them. Built with colour tokens on :root with a dark
- * variant, system font stack, 44 px minimum touch targets.
+ * means no other page can trigger them. Colour tokens on :root (the values of shared Look.kt), system font stack,
+ * 44 px minimum touch targets.
  */
 object StartPage {
     data class Site(val title: String, val url: String)
@@ -66,68 +66,80 @@ object StartPage {
     private const val PLAY_SVG = """<svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>"""
 
     private const val CSS = """
-:root{--bg:#f4f5f7;--panel:#fff;--sunk:#e9ecf0;--fg:#1b2027;--muted:#5d6876;--line:#dde2e8;--accent:#2f6fd0;--accent-soft:#e2ecfb;--on-accent:#fff;--ok:#2f8a5f;
---shadow:0 1px 2px rgb(20 30 50/.07),0 3px 10px rgb(20 30 50/.05);--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-@media (prefers-color-scheme:dark){:root{--bg:#111316;--panel:#1b1e23;--sunk:#252930;--fg:#e9ebef;--muted:#9ba5b1;--line:#2e333b;--accent:#8ab4ff;--accent-soft:#1e2a3f;--on-accent:#0c1322;--ok:#5cc28f;--shadow:0 1px 2px rgb(0 0 0/.45)}}
+:root{--fg:#15171a;--muted:#555b63;--line:#d3d8df;--edge:#a8a8a8;--accent:#3c6fb8;--sel-top:#6fa2dc;--sel-bottom:#3c6fb8;--sel-line:#2f5c9c;
+--row-b:#edf3fd;--btn-line:#777;--glyph:#262626;--ok:#3f9b48;--lcd-top:#f4f6e8;--lcd-bottom:#d9ddc5;--lcd-line:#8b8f79;--lcd-ink:#1f2118;--lcd-dim:#4c5040;
+--sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 var(--sans);-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#fff;color:var(--fg);font:15px/1.4 var(--sans);-webkit-tap-highlight-color:transparent}
 a{color:inherit;text-decoration:none}
-.wrap{max-width:1120px;margin:0 auto;padding:28px 32px 48px}
-header{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-.logo{width:52px;height:52px;border-radius:15px;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;flex:none}
-.logo svg{width:30px;height:30px}
-.brand h1{margin:0;font-size:26px;font-weight:650;letter-spacing:-.01em}
-.brand p{margin:2px 0 0;color:var(--muted);font-size:15px}
-.pills{margin-left:auto;display:flex;gap:10px;flex-wrap:wrap}
-.pill{display:flex;align-items:center;gap:10px;min-height:48px;max-width:360px;padding:0 18px;border-radius:24px;background:var(--panel);border:1px solid var(--line);font-size:15px;box-shadow:var(--shadow);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pill svg{flex:none;width:18px;height:18px}
-.pill.cta{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:600}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--ok);flex:none}
-form{margin:24px 0 0;display:flex}
-input[type=search]{flex:1;height:56px;border-radius:28px;border:1px solid var(--line);background:var(--panel);color:var(--fg);padding:0 24px;font:inherit;font-size:17px;box-shadow:var(--shadow);outline:none;-webkit-appearance:none}
-input[type=search]:focus{border-color:var(--accent)}
-input::placeholder{color:var(--muted)}
-.cont{display:flex;align-items:center;gap:12px;margin-top:14px;min-height:48px;padding:0 18px;border-radius:14px;background:var(--accent-soft);color:var(--fg);font-size:15px}
+.wrap{max-width:1040px;margin:0 auto;padding:18px 22px 40px}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.logo{width:46px;height:46px;border-radius:50%;border:1px solid var(--btn-line);background:radial-gradient(circle at 50% 30%,#fff 0,#fdfdfd 35%,#c6c6c6 100%);
+box-shadow:inset 0 1px 0 #fff,0 1px 1px rgb(0 0 0/.25);color:var(--accent);display:grid;place-items:center;flex:none}
+.logo svg{width:24px;height:24px}
+.brand h1{margin:0;font-size:21px;font-weight:700}
+.brand p{margin:1px 0 0;color:var(--muted);font-size:14px}
+.pills{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.pill,.btn,.chip{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--btn-line);background:linear-gradient(#fefefe,#cfcfcf);
+box-shadow:inset 0 1px 0 #fff;color:var(--glyph);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{min-height:40px;max-width:340px;padding:0 16px;border-radius:20px;font-size:14px}
+.pill svg{flex:none;width:16px;height:16px}
+.pill.cta{background:linear-gradient(var(--sel-top),var(--sel-bottom));border-color:var(--sel-line);color:#fff;font-weight:600}
+.pill:active,.btn:active,.chip:active{background:linear-gradient(#d0d0d0,#a8a8a8)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:inset 0 -1px 1px rgb(0 0 0/.3);flex:none}
+form{margin:18px 0 0;display:flex}
+input[type=search]{flex:1;height:44px;border-radius:22px;border:1px solid #8f959c;background:#fff;color:var(--fg);padding:0 20px;font:inherit;font-size:16px;
+box-shadow:inset 0 1px 3px rgb(0 0 0/.22);outline:none;-webkit-appearance:none}
+input[type=search]:focus{border-color:var(--accent);box-shadow:inset 0 1px 3px rgb(0 0 0/.22),0 0 0 3px rgb(60 111 184/.35)}
+input::placeholder{color:#767c84}
+.acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:16px}
+.act{display:flex;align-items:center;gap:14px;min-height:76px;padding:12px 16px;border-radius:10px;border:1px solid #9a9a9a;
+background:linear-gradient(#fefefe,#e2e2e2);box-shadow:inset 0 1px 0 #fff,0 1px 1px rgb(0 0 0/.15)}
+.act:active{background:linear-gradient(var(--sel-top),var(--sel-bottom));color:#fff;border-color:var(--sel-line)}
+.act:active span,.act:active svg{color:#fff}
+.act svg{width:34px;height:34px;flex:none;color:var(--accent)}
+.act b{display:block;font-size:17px;font-weight:650}
+.act span{display:block;color:var(--muted);font-size:13px;margin-top:1px}
+.cont{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:14px;min-height:44px;padding:0 16px;border-radius:7px;
+border:1px solid var(--lcd-line);background:linear-gradient(var(--lcd-top),var(--lcd-bottom));box-shadow:inset 0 1px 3px rgb(0 0 0/.25);color:var(--lcd-ink);font-size:15px}
 .cont b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cont span{color:var(--muted);flex:none}
-section{margin-top:30px}
-.sh{display:flex;align-items:center;justify-content:space-between;min-height:44px;margin-bottom:10px}
-.sh h2{margin:0;font-size:13px;font-weight:650;letter-spacing:.07em;text-transform:uppercase;color:var(--muted)}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:0 18px;border-radius:22px;background:var(--accent-soft);color:var(--accent);font-weight:600;font-size:15px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
-.tw{position:relative}
-.tile{display:flex;align-items:center;gap:14px;min-height:100px;height:100%;padding:16px 50px 16px 16px;border-radius:18px;background:var(--panel);border:1px solid var(--line);box-shadow:var(--shadow)}
-.tile:active,.card a:active{opacity:.75}
-.av{width:56px;height:56px;border-radius:16px;display:grid;place-items:center;font-size:26px;font-weight:700;color:#fff;flex:none}
-.tt{min-width:0}
-.tt b{font-size:17px;font-weight:600;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
-.tt span{display:block;color:var(--muted);font-size:13px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.more{position:absolute;top:4px;right:4px;width:44px;height:44px;border-radius:22px;display:grid;place-items:center;color:var(--muted)}
-.empty{border:2px dashed var(--line);border-radius:18px;padding:26px 28px;color:var(--muted);font-size:16px;line-height:1.5}
+.cont span{color:var(--lcd-dim);flex:none}
+section{margin-top:22px;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.sh{display:flex;align-items:center;justify-content:space-between;min-height:40px;padding:0 6px 0 12px;background:linear-gradient(#f7f7f7,#dcdcdc);border-bottom:1px solid var(--edge)}
+.sh h2{margin:0;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#4b535e}
+.btn{justify-content:center;min-height:30px;padding:0 12px;border-radius:4px;font-size:13px}
+.grid,.cards{display:block}
+.tw,.card{position:relative;border-bottom:1px solid #e3e7ec}
+.tw:nth-child(even),.card:nth-child(even){background:var(--row-b)}
+.tw:last-child,.card:last-child{border-bottom:0}
+.tile{display:flex;align-items:center;gap:12px;min-height:54px;padding:6px 56px 6px 12px}
+.tile:active,.card>a:active{background:linear-gradient(var(--sel-top),var(--sel-bottom));color:#fff}
+.tile:active .tt span,.card>a:active .meta{color:#fff}
+.av{width:34px;height:34px;border-radius:8px;display:grid;place-items:center;font-size:17px;font-weight:700;color:#fff;flex:none;box-shadow:inset 0 -1px 2px rgb(0 0 0/.25)}
+.tt{min-width:0;display:flex;align-items:baseline;gap:12px;flex:1}
+.tt b{font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tt span{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-left:auto}
+.more{position:absolute;top:5px;right:6px;width:44px;height:44px;border-radius:22px;display:grid;place-items:center;color:var(--muted)}
+.empty{padding:20px 16px;color:var(--muted);font-size:15px;line-height:1.5}
 .empty b{color:var(--fg)}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
-.card{border-radius:18px;background:var(--panel);border:1px solid var(--line);overflow:hidden;box-shadow:var(--shadow);display:flex;flex-direction:column}
-.thumb{aspect-ratio:16/9;background:var(--sunk);position:relative;display:grid;place-items:center;color:var(--muted)}
+.card{display:flex;align-items:center}
+.card>a{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:6px 12px}
+.thumb{width:104px;aspect-ratio:16/9;flex:none;background:#e3e6ea;border:1px solid var(--line);position:relative;display:grid;place-items:center;color:#8e9298;overflow:hidden}
+.thumb svg{width:26px;height:26px}
 .thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.cb{padding:12px 14px 4px}
-.cb b{font-size:16px;font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.meta{color:var(--muted);font-size:13px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ca{padding:8px 14px 14px;margin-top:auto}
-details{margin-top:34px;border-top:1px solid var(--line);padding-top:10px}
-summary{list-style:none;color:var(--muted);font-size:15px;min-height:48px;display:flex;align-items:center;gap:8px}
+.cb{min-width:0}
+.cb b{font-size:15px;font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.meta{color:var(--muted);font-size:13px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ca{padding:0 10px;flex:none}
+details{margin-top:24px;border-top:1px solid var(--line);padding-top:6px}
+summary{list-style:none;color:var(--muted);font-size:14px;min-height:44px;display:flex;align-items:center;gap:8px}
 summary::-webkit-details-marker{display:none}
-summary:before{content:"";width:0;height:0;border:6px solid transparent;border-left:8px solid var(--muted);margin-right:-2px}
-details[open] summary:before{border:6px solid transparent;border-top:8px solid var(--muted);margin-top:6px}
-.chips{display:flex;flex-wrap:wrap;gap:10px;margin:4px 0 6px}
-.chip{min-height:44px;display:inline-flex;align-items:center;padding:0 16px;border-radius:22px;border:1px solid var(--line);background:var(--panel);font-size:15px}
-.tip{margin-top:26px;color:var(--muted);font-size:14px}
-.acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:22px}
-.act{display:flex;align-items:center;gap:16px;min-height:96px;padding:16px 20px;border-radius:18px;background:var(--panel);border:1px solid var(--line);box-shadow:var(--shadow)}
-.act:active{opacity:.75}
-.act svg{width:40px;height:40px;flex:none;color:var(--accent)}
-.act b{display:block;font-size:19px;font-weight:650}
-.act span{display:block;color:var(--muted);font-size:14px;margin-top:2px}
-@media (max-width:640px){.wrap{padding:20px 16px 40px}.pills{margin-left:0}.grid{grid-template-columns:1fr 1fr}}
+summary:before{content:"";width:0;height:0;border:5px solid transparent;border-left:7px solid var(--muted);margin-right:-2px}
+details[open] summary:before{border:5px solid transparent;border-top:7px solid var(--muted);margin-top:5px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 6px}
+.chip{min-height:40px;padding:0 14px;border-radius:20px;font-size:14px}
+.tip{margin-top:22px;color:var(--muted);font-size:13px}
+@media (max-width:640px){.wrap{padding:14px 12px 32px}.pills{margin-left:0}.tt{flex-direction:column;gap:0}.tt span{margin-left:0}}
 """
 
     fun html(m: Model): String {
@@ -135,7 +147,7 @@ details[open] summary:before{border:6px solid transparent;border-top:8px solid v
         fun act(a: String, i: Int? = null) = "tabcast://$a?" + (if (i != null) "i=$i&" else "") + "k=$k"
         val sb = StringBuilder(8192)
         sb.append("""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">""")
-        sb.append("""<meta name="color-scheme" content="light dark"><title>Tab Cast</title><style>""").append(CSS).append("</style></head><body><div class=wrap>")
+        sb.append("""<meta name="color-scheme" content="light"><title>Tab Cast</title><style>""").append(CSS).append("</style></head><body><div class=wrap>")
 
         // Header: brand, TV status, what's playing.
         sb.append("<header><div class=logo>").append(CAST_SVG).append("</div><div class=brand><h1>Tab Cast</h1>")
