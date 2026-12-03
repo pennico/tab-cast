@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 (2026-12-03, both apps and Tab Cast for Mac): the 0.6 previews as a release, one icon
+
+1. **0.6.0 = 0.6.0-dev3 as a release** (no other code changes): the new look of both apps (dev3), sound sooner and
+   "Check for updates" everywhere (dev2), and the Mac's screen on the TV with **Tab Cast for Mac** (dev1, dev2).
+2. **One icon for every app**: the tablet app, Tab Cast for Mac (which had none) and the update repo use Tab Cast TV's
+   icon, a light-blue screen with a play triangle on dark slate. The Mac's menu bar shows the same screen with a play
+   triangle (filled while casting). Source: `tools/icon/` (SVG + `make-icons.sh` for the Mac `.icns` and the repo icon).
+
 ## 0.6.0-dev3 (2026-11-28, preview of both apps): the new look
 
 1. **One look for both apps** (`shared/…/look/Look.kt`: own colours and gradients drawn in code, the system font, no
