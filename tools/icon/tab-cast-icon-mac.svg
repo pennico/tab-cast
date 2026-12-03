@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Tab Cast for Mac's app icon: the same 48-unit icon as tab-cast-icon.svg on the macOS icon grid (an 824-point
+     rounded square in a 1024 canvas, corner radius 185), so it sits with the other Mac apps. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs><clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="185" ry="185"/></clipPath></defs>
+  <g clip-path="url(#sq)">
+    <g transform="translate(100 100) scale(17.1666667)">
+      <path fill="#1E2A33" d="M0,0h48v48h-48z"/>
+      <path fill="#4FC3F7" d="M6,10h36v24h-36z"/>
+      <path fill="#1E2A33" d="M20,15l10,7l-10,7z"/>
+      <path fill="#4FC3F7" d="M16,38h16v3h-16z"/>
+    </g>
+  </g>
+</svg>

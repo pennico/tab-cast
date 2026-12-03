@@ -27,9 +27,10 @@ build/tabcast: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LIBS)
 
 # A stamp file: make can't name a target with a space ("Tab Cast.app").
-build/app.stamp: build/tabcast Info.plist
-	@mkdir -p "$(APP)/Contents/MacOS"
+build/app.stamp: build/tabcast Info.plist Resources/AppIcon.icns
+	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	cp Info.plist "$(APP)/Contents/Info.plist"
+	cp Resources/AppIcon.icns "$(APP)/Contents/Resources/AppIcon.icns"
 	cp build/tabcast "$(APP)/Contents/MacOS/tabcast"
 	codesign --force --sign "$(SIGN_ID)" "$(APP)" 2>/dev/null || codesign --force --sign - "$(APP)"
 	@touch $@

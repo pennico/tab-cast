@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The Tab Cast icon for every app: Tab Cast TV's launcher icon (tv/src/main/res/drawable/ic_tv.xml), a screen with a
+     play triangle. Full-bleed square, 48 units. tools/icon/make-icons.sh renders the Mac and update-repo icons from it. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <path fill="#1E2A33" d="M0,0h48v48h-48z"/>
+  <path fill="#4FC3F7" d="M6,10h36v24h-36z"/>
+  <path fill="#1E2A33" d="M20,15l10,7l-10,7z"/>
+  <path fill="#4FC3F7" d="M16,38h16v3h-16z"/>
+</svg>

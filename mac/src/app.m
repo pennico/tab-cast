@@ -40,7 +40,10 @@ static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQu
 }
 
 - (void)setIcon:(BOOL)casting {
-    NSImage *img = [NSImage imageWithSystemSymbolName:casting ? @"tv.fill" : @"tv" accessibilityDescription:@"Tab Cast"];
+    // The menu-bar glyph of the Tab Cast icon (a screen with a play triangle, as Tab Cast TV's), filled while casting.
+    NSImage *img = [NSImage imageWithSystemSymbolName:casting ? @"play.tv.fill" : @"play.tv" accessibilityDescription:@"Tab Cast"];
+    if (!img)
+        img = [NSImage imageWithSystemSymbolName:casting ? @"tv.fill" : @"tv" accessibilityDescription:@"Tab Cast"];
     img.template = YES;
     _item.button.image = img;
 }
