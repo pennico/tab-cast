@@ -750,17 +750,27 @@ class BrowserActivity : AppCompatActivity() {
 
     /** The "Open in …?" question on screen now: one at a time (a page could ask again and again after one tap). */
     private var asking: android.app.Dialog? = null
-    /** The user said Cancel on this page: it asks no more until the next page. */
-    private var askingRefused = false
-    /** When the user last touched the screen: a redirect right after a tap counts as following the tap. */
-    private var lastTouchAt = 0L
+    /**
+     * When the user said Cancel (0 = not on this page): the page asks no more while the tap that let it ask can still
+     * carry it ([TAP_FOLLOW_MS]). A later tap of the user's own (a phone number, a map) is asked about again.
+     */
+    private var refusedAt = 0L
+    /**
+     * When a tap in the page itself last started a navigation of the main page (0 = none since): a server redirect of
+     * that navigation to another app (a tracker, "continue in the app") follows the tap. A scroll or a touch on Tab
+     * Cast's own bars is no tap in the page, so it lets nothing through.
+     */
+    private var tapNavAt = 0L
 
-    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
-        if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) lastTouchAt = android.os.SystemClock.uptimeMillis()
-        return super.dispatchTouchEvent(ev)
+    private fun now() = android.os.SystemClock.uptimeMillis()
+
+    /** A main-page redirect follows a tap in the page that started a navigation just before (once per tap). */
+    private fun redirectFollowsTap(): Boolean {
+        val at = tapNavAt
+        if (at == 0L || now() - at >= TAP_FOLLOW_MS) return false
+        tapNavAt = 0L
+        return true
     }
-
-    private fun touchedRecently() = lastTouchAt != 0L && android.os.SystemClock.uptimeMillis() - lastTouchAt < TAP_FOLLOW_MS
 
     /** A page's link to another app, after a tap: say which app first (the page can't leave Tab Cast unasked). */
     private fun askToOpen(i: Intent) {
@@ -768,7 +778,9 @@ class BrowserActivity : AppCompatActivity() {
             AppLog.i("page link not asked about: the browser is going away"); return
         }
         if (asking?.isShowing == true) { AppLog.i("page link not asked about: a question is already open"); return }
-        if (askingRefused) { AppLog.i("page link not asked about: the user said Cancel on this page"); return }
+        if (refusedAt != 0L && now() - refusedAt < TAP_FOLLOW_MS) {
+            AppLog.i("page link not asked about: the user said Cancel just now"); return
+        }
         val app = PageLinks.appName(this, i)
         asking = dialog("Open in $app?").setMessage("The page wants to open $app. Tab Cast stays open behind it.")
             .setPositiveButton("Open") { _, _ ->
@@ -776,7 +788,7 @@ class BrowserActivity : AppCompatActivity() {
                     AppLog.i("page link: $app not opened: ${e.javaClass.simpleName}")
                     Toast.makeText(this, "No app on this tablet opens this link.", Toast.LENGTH_SHORT).show()
                 }
-            }.setNegativeButton("Cancel") { _, _ -> askingRefused = true }.show()
+            }.setNegativeButton("Cancel") { _, _ -> refusedAt = now() }.show()
     }
 
     /** A main-page link to another app was refused: said once per page (the user may have tapped and seen nothing). */
@@ -807,12 +819,14 @@ class BrowserActivity : AppCompatActivity() {
                     Toast.makeText(this@BrowserActivity, "Blocked an ad page (${Urls.host(url)})", Toast.LENGTH_SHORT).show()
                     return true
                 }
+                if (request.isForMainFrame && request.hasGesture() && !request.isRedirect) tapNavAt = now()
                 if (request.isForMainFrame && applyRuleUa(url)) { view.loadUrl(url); return true }
                 return false
             }
             // intent: and other apps' links: only after a tap in the page itself, never into Tab Cast, and asked first.
-            // A server redirect (a tracker, "continue in the app") after a tap has no gesture of its own: the tap counts.
-            val tapped = request.hasGesture() || (request.isRedirect && request.isForMainFrame && touchedRecently())
+            // A server redirect (a tracker, "continue in the app") of a navigation the user's tap started has no gesture
+            // of its own: that tap counts.
+            val tapped = request.hasGesture() || (request.isRedirect && request.isForMainFrame && redirectFollowsTap())
             when (val d = PageLinks.decide(this@BrowserActivity, url, request.isForMainFrame, tapped)) {
                 is PageLinks.Refuse -> {
                     AppLog.i("page link not opened (${url.substringBefore(':').take(20)}:): ${d.why}")
@@ -833,7 +847,7 @@ class BrowserActivity : AppCompatActivity() {
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             catcher.newPage(url)
-            askingRefused = false; refusalShown = false
+            refusedAt = 0L; refusalShown = false
             if (Urls.isHttp(url)) urlBar.setText(url)
             progress.visibility = View.VISIBLE
             pageProgress = 0
@@ -899,7 +913,10 @@ class BrowserActivity : AppCompatActivity() {
     }
 }
 
-/** A redirect this soon after a touch follows the user's tap (a page's own activation lasts about as long). */
+/**
+ * A redirect this soon after a tap's navigation follows that tap, and a Cancel holds this long (a page's own activation
+ * from one tap lasts about as long).
+ */
 private const val TAP_FOLLOW_MS = 5_000L
 
 /** Which remote the one "Remote" opens. */

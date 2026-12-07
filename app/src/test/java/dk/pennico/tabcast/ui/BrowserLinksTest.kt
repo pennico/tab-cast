@@ -12,6 +12,7 @@ import dk.pennico.tabcast.cast.Device
 import dk.pennico.tabcast.cast.Protocol
 import org.junit.Before
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -210,18 +211,54 @@ class BrowserLinksTest {
         assertEquals(0, showing())
     }
 
-    /** A tracker's redirect to an app right after the user's tap is asked about; without a tap it is refused, and said so. */
+    /**
+     * A tracker's redirect to an app right after the user's tap on a link in the page is asked about; without such a
+     * tap it is refused, and said so. A scroll or a touch on the browser's own bars is no tap in the page.
+     */
     @Test fun aRedirectRightAfterATapCountsAsTapped() {
         val c = open("https://shop.example/")
         val a = c.get()
         val web = webOf(a)
         val client = shadowOf(web).webViewClient
-        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = false, redirect = true)))
+        val toApp = req("market://details?id=x", main = true, gesture = false, redirect = true)
+        assertTrue(client.shouldOverrideUrlLoading(web, toApp))
         assertEquals("no tap: refused", 0, showing())
         assertEquals("The page tried to open another app; nothing was opened", org.robolectric.shadows.ShadowToast.getTextOfLatestToast())
+        // The user scrolls the page (or touches the address bar): the page's redirect still has no tap behind it.
         a.dispatchTouchEvent(android.view.MotionEvent.obtain(0, 0, android.view.MotionEvent.ACTION_DOWN, 10f, 10f, 0))
-        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = false, redirect = true)))
+        assertTrue(client.shouldOverrideUrlLoading(web, toApp))
+        assertEquals("a touch that started no navigation lets nothing through", 0, showing())
+        // A tap on a link in the page: its navigation's redirect to the app is asked about.
+        assertFalse(client.shouldOverrideUrlLoading(web, req("https://track.example/r", main = true, gesture = true)))
+        assertTrue(client.shouldOverrideUrlLoading(web, toApp))
         assertEquals("asked after the tap", 1, showing())
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertNotNull(shadowOf(a).nextStartedActivity)
+        // One tap, one redirect: the page can't use it again.
+        assertTrue(client.shouldOverrideUrlLoading(web, toApp))
+        assertEquals("the tap was used", 0, showing())
+        // A tap's navigation long ago doesn't count either.
+        assertFalse(client.shouldOverrideUrlLoading(web, req("https://track.example/r", main = true, gesture = true)))
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(6))
+        assertTrue(client.shouldOverrideUrlLoading(web, toApp))
+        assertEquals("too long after the tap", 0, showing())
+        assertNull(shadowOf(a).nextStartedActivity)
+    }
+
+    /** After Cancel the page can't ask again on the same tap, but a later tap of the user's own on an app link is asked. */
+    @Test fun aLaterTapAfterCancelIsAskedAgain() {
+        val a = open("https://shop.example/").get()
+        val web = webOf(a)
+        val client = shadowOf(web).webViewClient
+        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = true)))
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = true)))
+        assertEquals("not again on the same tap", 0, showing())
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(6))
+        assertTrue(client.shouldOverrideUrlLoading(web, req("tel:+4512345678", main = true, gesture = true)))
+        assertEquals("the user's own later tap is asked about", 1, showing())
     }
 
     /**

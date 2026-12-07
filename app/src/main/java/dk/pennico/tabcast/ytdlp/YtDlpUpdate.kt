@@ -69,7 +69,7 @@ internal class YtDlpUpdate(private val apiUrl: String, private val dir: File, pr
             if (!got.equals(want, ignoreCase = true)) return Outcome.Refused("the download doesn't match the release's SHA-256")
             var renamed = false
             if (!whenIdle { renamed = part.renameTo(File(dir, BIN)) })
-                return Outcome.Refused("yt-dlp was busy finding a video for a minute; try the update again")
+                return Outcome.Refused(BUSY)
             if (!renamed) throw IOException("can't put the new yt-dlp in place")
             return Outcome.Installed(tag, name)
         } catch (e: TooBig) {
@@ -118,6 +118,11 @@ internal class YtDlpUpdate(private val apiUrl: String, private val dir: File, pr
         const val TRUSTED = "https://github.com/yt-dlp/"
         const val BIN = "yt-dlp"            // the zip of Python code youtubedl-android runs (not yt-dlp_linux etc.)
         const val SUMS = "SHA2-256SUMS"
+        /** [Outcome.Refused]'s reason when runs of yt-dlp went on for the whole wait (nothing is wrong with the release). */
+        const val BUSY = "yt-dlp was busy finding a video for a minute; try the update again"
+
+        /** [o] counts as the week's update check: all but [BUSY] (the automatic update then tries at the next start). */
+        fun checked(o: Outcome) = !(o is Outcome.Refused && o.why == BUSY)
         private const val MAX_JSON = 2L shl 20
         private const val MAX_SUMS = 64L shl 10
         private const val MAX_BIN = 64L shl 20 // about 3 MB today

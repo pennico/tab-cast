@@ -144,13 +144,12 @@ object YtDlp {
             withTimeoutOrNull(timeoutMs) {
                 runInterruptible(Dispatchers.IO) {
                     // A run reads the yt-dlp file while it goes: an update waits for it before swapping the file.
-                    runs.readLock().lockInterruptibly()
-                    try {
+                    runs.run {
                         YoutubeDL.getInstance().execute(req, id, true) { _, _, line ->
                             if (line.length < 2000) lines += line
                             YtDlpOutput.step(line)?.let { st -> timeline.add(st); onStep?.invoke(st) }
                         }
-                    } finally { runs.readLock().unlock() }
+                    }
                 }
             } ?: run {
                 try { YoutubeDL.getInstance().destroyProcessById(id) } catch (_: Exception) {}
@@ -181,8 +180,8 @@ object YtDlp {
     }
 
     private val updateLock = Mutex()
-    /** Runs of yt-dlp hold it for reading; the update's swap of the yt-dlp file for writing (see [YtDlpUpdate]). */
-    private val runs = java.util.concurrent.locks.ReentrantReadWriteLock()
+    /** Runs of yt-dlp and the update's swap of the yt-dlp file (see [YtDlpUpdate]) never overlap. */
+    private val runs = YtDlpRuns()
 
     /**
      * Updates yt-dlp from its GitHub releases (stable or nightly), checked first: see [YtDlpUpdate]. A release that
@@ -198,14 +197,12 @@ object YtDlp {
                 // The folder youtubedl-android runs yt-dlp from, and the version keys its own updater kept.
                 val dir = File(app.noBackupFilesDir, "youtubedl-android/${YoutubeDL.ytdlpDirName}")
                 val libPrefs = app.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
-                val res = YtDlpUpdate(ch.apiUrl, dir, whenIdle = { swap ->
-                    val w = runs.writeLock()
-                    if (!w.tryLock(60, java.util.concurrent.TimeUnit.SECONDS)) false else try { swap(); true } finally { w.unlock() }
-                }).run(libPrefs.getString("dlpVersion", null))
+                val res = YtDlpUpdate(ch.apiUrl, dir, whenIdle = { swap -> runs.swapWhenIdle(60_000, swap) })
+                    .run(libPrefs.getString("dlpVersion", null))
                 if (res is YtDlpUpdate.Outcome.Installed)
                     libPrefs.edit().putString("dlpVersion", res.tag).putString("dlpVersionName", res.name).apply()
                 cachedVersion = null
-                TabCastApp.prefs.ytdlpLastUpdate = System.currentTimeMillis()
+                if (YtDlpUpdate.checked(res)) TabCastApp.prefs.ytdlpLastUpdate = System.currentTimeMillis()
                 val v = version(ctx)
                 when (res) {
                     is YtDlpUpdate.Outcome.Installed -> { AppLog.i("yt-dlp update ($chName): checked and installed ${res.tag}"); "Updated to $v" }

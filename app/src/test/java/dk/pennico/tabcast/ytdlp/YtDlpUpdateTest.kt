@@ -119,10 +119,10 @@ class YtDlpUpdateTest {
     }
 
     /**
-     * A yt-dlp run going on reads the file by its name while it imports: the checked file is swapped in only once no
-     * run is going, and when that takes too long nothing is changed.
+     * The swap of the checked file happens only inside [YtDlpUpdate]'s whenIdle (see [YtDlpRunsTest] for the wait for
+     * running yt-dlp), and when whenIdle says it couldn't, nothing is changed.
      */
-    @Test fun theFileIsSwappedOnlyWhileNoRunIsGoing() {
+    @Test fun theFileIsSwappedOnlyInsideWhenIdle() {
         release()
         var installedWhenSwapped: ByteArray? = null
         val r = YtDlpUpdate("${base}api/latest", dir, trusted = base, whenIdle = { swap ->
@@ -131,8 +131,12 @@ class YtDlpUpdateTest {
         }).run("2026.11.01")
         assertTrue("installed, not $r", r is YtDlpUpdate.Outcome.Installed)
         assertArrayEquals(newBin, installedWhenSwapped)
-        assertKeptOld(YtDlpUpdate("${base}api/latest", dir.also { installed.writeBytes(oldBin) }, trusted = base,
-            whenIdle = { false }).run("2026.11.01"))
+        val busy = YtDlpUpdate("${base}api/latest", dir.also { installed.writeBytes(oldBin) }, trusted = base,
+            whenIdle = { false }).run("2026.11.01")
+        assertKeptOld(busy)
+        assertFalse("busy isn't the week's check: the automatic update tries again", YtDlpUpdate.checked(busy))
+        assertTrue(YtDlpUpdate.checked(r))
+        assertTrue(YtDlpUpdate.checked(YtDlpUpdate.Outcome.Refused("the download doesn't match the release's SHA-256")))
     }
 
     @Test fun sameVersionDownloadsNothing() {
