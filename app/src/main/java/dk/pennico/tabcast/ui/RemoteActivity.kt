@@ -37,7 +37,7 @@ class RemoteActivity : AppCompatActivity() {
         status = text("", 14f, false, dk.pennico.tabcast.look.Look.LCD_DIM).apply { gravity = Gravity.CENTER }
         error = text("", 14f, false, dk.pennico.tabcast.look.Look.WARN)
         retry = button("Try again through the tablet (relay)", outlined = true) {
-            lifecycleScope.launch { CastManager.retryViaRelay()?.let { info("Couldn't cast", it) } }
+            lifecycleScope.launch { CastManager.retryViaRelay()?.takeIf { it != CastManager.STOPPED }?.let { info("Couldn't cast", it) } }
         }
         seek = Slider(this).apply {
             valueFrom = 0f; valueTo = 1f; value = 0f

@@ -102,7 +102,7 @@ object CastFlow {
         askNotifications(act)
         Toast.makeText(act, "Sending to ${d.name}…", Toast.LENGTH_SHORT).show()
         act.lifecycleScope.launch {
-            val err = CastManager.cast(d, m)
+            val err = CastManager.cast(d, m) { saved, found -> askSwitch(act, saved, found) }
             if (err == null) {
                 if (remember) TabCastApp.prefs.addRecent(StartPage.Recent(m.title ?: Urls.path(m.url).substringAfterLast('/').ifEmpty { Urls.host(m.url) },
                     m.pageUrl, m.url, m.thumb, System.currentTimeMillis(), d.name))
@@ -110,9 +110,29 @@ object CastFlow {
                 else Toast.makeText(act, "Playing on ${d.name}", Toast.LENGTH_SHORT).show()
                 done(true)
             } else {
-                if (!act.isFinishing) act.info("Couldn't cast", err)
+                // Stopped while it was being set up: the user did that, nothing to report.
+                if (err != CastManager.STOPPED && !act.isFinishing) act.info("Couldn't cast", err)
                 done(false)
             }
+        }
+    }
+
+    /**
+     * The saved TV didn't answer and another receiver did: never switch to it silently (it could be a neighbour's
+     * receiver, which would get the casts and the page's login). True when the user says use it.
+     */
+    suspend fun askSwitch(act: AppCompatActivity, saved: Device, found: Device): Boolean {
+        if (act.isFinishing || act.isDestroyed) return false
+        return kotlinx.coroutines.suspendCancellableCoroutine { k ->
+            var answered = false
+            fun answer(v: Boolean) { if (!answered) { answered = true; if (k.isActive) k.resumeWith(Result.success(v)) } }
+            val dlg = act.dialog("TV not found")
+                .setMessage(dk.pennico.tabcast.cast.MovedTv.question(saved, found))
+                .setPositiveButton("Use it") { _, _ -> answer(true) }
+                .setNegativeButton("No") { _, _ -> answer(false) }
+                .setOnDismissListener { answer(false) }
+                .show()
+            k.invokeOnCancellation { act.runOnUiThread { dlg.dismiss() } }
         }
     }
 }

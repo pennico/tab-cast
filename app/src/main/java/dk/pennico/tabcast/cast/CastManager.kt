@@ -129,13 +129,32 @@ object CastManager {
         return out
     }
 
-    /** Cast [m] to [d]. Returns null on success or a message for the user. */
-    suspend fun cast(d: Device, m: CastMedia): String? {
+    /** What [cast] returns when Stop (or a newer cast) came while it was being set up: nothing to show. */
+    const val STOPPED = "Stopped"
+
+    /**
+     * Cast [m] to [d]. Returns null on success, [STOPPED], or a message for the user. [confirmSwitch] is asked when
+     * the saved TV doesn't answer and another receiver (another name) does: true = use that one from now on.
+     */
+    suspend fun cast(d: Device, m: CastMedia, confirmSwitch: suspend (saved: Device, found: Device) -> Boolean = { _, _ -> false }): String? {
         val gen = castGen.incrementAndGet()
-        return withContext(dispatcher) { castImpl(d, m, gen) }
+        return withContext(dispatcher) { castImpl(d, m, gen, confirmSwitch) }
     }
 
-    private suspend fun castImpl(d: Device, m: CastMedia, gen: Int): String? {
+    /** Takes [target] as the saved TV's new entry (and default) in place of [d]. */
+    private fun switchTo(d: Device, target: Device) {
+        TabCastApp.devices.replace(d, target)
+        if (TabCastApp.prefs.defaultDevice == d.key) TabCastApp.prefs.defaultDevice = target.key
+    }
+
+    private suspend fun castImpl(d: Device, m: CastMedia, gen: Int,
+                                 confirmSwitch: suspend (Device, Device) -> Boolean): String? {
+        var opened: RelayServer.Session? = null // the relay session this call opened: closed again if it is dropped
+        fun dropOpened() {
+            val s = opened ?: return
+            relay.close(s.id)
+            if (relaySession === s) relaySession = null
+        }
         return try {
             CastService.start(app)
             _state.update {
@@ -145,13 +164,26 @@ object CastManager {
             var target = d
             val ip = try { connect(d) } catch (e: IOException) {
                 AppLog.i("connect failed (${e.message}); scanning for the TV on port ${d.port}")
-                val found = Net.scan(app, listOf(d.protocol)).filter { it.port == d.port }
-                val moved = found.singleOrNull() ?: found.firstOrNull { it.name == d.name } ?: throw e
-                if (moved.host == d.host) throw e
-                target = d.copy(host = moved.host)
-                TabCastApp.devices.replace(d, target)
-                if (TabCastApp.prefs.defaultDevice == d.key) TabCastApp.prefs.defaultDevice = target.key
-                AppLog.i("TV moved to ${target.host}; retrying")
+                val found = Net.scan(app, listOf(d.protocol))
+                target = when (val c = MovedTv.choose(d, found)) {
+                    null -> throw e
+                    is MovedTv.Choice.Adopt -> {
+                        AppLog.i("TV \"${d.name}\" moved from ${d.host} to ${c.device.host} (same name); switching to it")
+                        c.device
+                    }
+                    is MovedTv.Choice.Ask -> {
+                        AppLog.i("TV \"${d.name}\" not at ${d.host}; found \"${c.device.name}\" at ${c.device.host}; asking before using it")
+                        val yes = withTimeoutOrNull(120_000) { withContext(Dispatchers.Main) { confirmSwitch(d, c.device) } } == true
+                        if (!yes) {
+                            AppLog.i("not switching to ${c.device.host}: the user didn't say yes")
+                            throw IOException("Your TV wasn't found at ${d.host}. ${c.device.name} at ${c.device.host} answered, " +
+                                "but Tab Cast didn't use it. Check that the TV is on, or add it again under Set up TVs.")
+                        }
+                        AppLog.i("switching from ${d.host} to \"${c.device.name}\" at ${c.device.host} (the user said yes)")
+                        c.device
+                    }
+                }
+                switchTo(d, target)
                 connect(target)
             }
             val prefs = TabCastApp.prefs
@@ -167,13 +199,13 @@ object CastManager {
             val hls = Classify.fromMime(m.mime) == Kind.HLS || Classify.fromUrl(m.url) == Kind.HLS
             val check = if (hls) checkMaster(m.url, hdr, limits) else null
             check?.let { AppLog.i("HLS master: ${it.note}") }
-            _state.update { it.copy(quality = check?.takeIf { c -> c.kept + c.dropped > 0 }?.note) }
             val filter: ((String) -> String)? = if (hls) { text -> HlsFilter.filter(text, limits).text } else null
             var masterViaTablet = false
             if (useRelay) {
                 val port = relay.start(RELAY_PORT)
                 val s = relay.open(hdr, filter) { u -> cookieFor(u) }
                 relaySession = s
+                opened = s
                 url = relay.url("$ip:$port", s, m.url)
             } else if (target.protocol == Protocol.FCAST) {
                 val ck = cookieFor(m.url)
@@ -183,26 +215,46 @@ object CastManager {
                     val port = relay.start(RELAY_PORT)
                     val s = relay.open(hdr, filter, onlyManifest = true) { u -> cookieFor(u) }
                     relaySession = s
+                    opened = s
                     url = relay.url("$ip:$port", s, m.url)
                     masterViaTablet = true
                 }
             }
+            // The quality line only when the TV really gets the filtered master (a Chromecast with the relay off doesn't).
+            _state.update { it.copy(quality = qualityNote(check, filtered = useRelay || masterViaTablet)) }
             AppLog.i("cast to ${target.label} (${target.host}): ${m.mime}${if (useRelay) " via relay" else if (masterViaTablet) " (playlist via tablet)" else ""} ${m.url.take(300)}")
             val dev = device ?: throw IOException("not connected")
-            if (gen != castGen.get()) { AppLog.i("cast of ${m.title} dropped: stopped or replaced meanwhile"); return "Stopped" }
+            if (gen != castGen.get()) {
+                AppLog.i("cast of ${m.title} dropped: stopped or replaced meanwhile")
+                dropOpened()
+                return STOPPED
+            }
             val meta = Metadata(m.title ?: "Tab Cast", m.thumb)
             dev.load(LoadRequest.Url(m.mime, url, 0.0, null, null, meta, tvHeaders))
+            // Stop can come while the TV takes the load (it may take seconds): then the TV is told to stop again and
+            // nothing here may mark the cast as on.
+            if (gen != castGen.get()) return droppedAfterLoad(dev, m, ::dropOpened)
             TabCastApp.prefs.castingOn = target.key
+            if (gen != castGen.get()) { TabCastApp.prefs.castingOn = null; return droppedAfterLoad(dev, m, ::dropOpened) }
             _state.update { it.copy(device = target, relayed = useRelay, canVolume = dev.supportsFeature(DeviceFeature.SET_VOLUME)) }
-            if (masterViaTablet) watchMasterFetch(relaySession!!, m, meta, tvHeaders)
+            if (masterViaTablet) opened?.let { watchMasterFetch(it, m, meta, tvHeaders) }
             keepAlive(gen)
             null
         } catch (e: Exception) {
             AppLog.e("cast failed", e)
+            dropOpened()
             val msg = e.message ?: e.javaClass.simpleName
             _state.update { it.copy(error = msg, playback = Play.IDLE) }
             msg
         }
+    }
+
+    /** A Stop came while the TV took the load: tell the TV to stop (off the cast thread) and close what was opened. */
+    private fun droppedAfterLoad(dev: CastingDevice, m: CastMedia, dropOpened: () -> Unit): String {
+        AppLog.i("cast of ${m.title} stopped while the TV was loading it; telling the TV to stop")
+        dropOpened()
+        withDeadline("Stop", dev) { it.stopPlayback() }
+        return STOPPED
     }
 
     /** Fetches [url] on the tablet; if it is an HLS master, what [limits] would leave out. Null if it can't tell. */
