@@ -206,6 +206,13 @@ object TvLink {
     fun mirrorVideo(data: ByteArray, key: Boolean, ptsUs: Long): Boolean =
         peer?.sendLatest(Wire.VIDEO, data, if (key) Wire.FLAG_KEY else 0, ptsUs, keep = 6) ?: false
 
+    /**
+     * 0.5.4: an encoded frame that must arrive (the frames sent again from a key frame when the TV asks for one): the
+     * link's queue that drops nothing, ahead of live frames. False when the link is closed.
+     */
+    fun mirrorVideoSure(data: ByteArray, key: Boolean, ptsUs: Long): Boolean =
+        peer?.send(Wire.VIDEO, data, if (key) Wire.FLAG_KEY else 0, ptsUs) ?: false
+
     /** 20 ms of sound (PCM); on a slow link the oldest waiting ones go (at most ~0.5 s queued). */
     fun mirrorAudio(data: ByteArray, ptsUs: Long): Boolean = peer?.sendLatest(Wire.AUDIO, data, 0, ptsUs, keep = 25) ?: false
 

@@ -31,6 +31,21 @@ class MirrorRecoveryTest {
             .forEach { assertEquals(0, r.lost(it, 50)) }
     }
 
+    /**
+     * The three logged sessions that stopped (after 13 s, 17 s and 369 s), replayed with every loss time of their logs,
+     * the ones the software encoder had included, as hardware losses: none of them stops now.
+     */
+    @Test fun theThreeLoggedSessionsKeepMirroring() {
+        val sessions = listOf(
+            listOf(3.0, 10.0, 12.0, 12.3, 13.0, 13.4),
+            listOf(3.0, 9.0, 14.0, 14.3, 16.0, 17.0),
+            listOf(4.0, 24.0, 104.0, 154.0, 165.0, 283.0, 294.0, 358.0, 361.0, 364.0, 364.5, 365.0, 369.0))
+        for (losses in sessions) {
+            val r = started()
+            for (t in losses) assertEquals("loss at $t s", 0, r.lost((t * 1000).toLong(), 30))
+        }
+    }
+
     @Test fun thePauseGrowsWithTheLosses() {
         val r = started()
         r.lost(1_000, 10); assertEquals(300L, r.retryDelayMs())

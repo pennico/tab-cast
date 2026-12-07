@@ -74,6 +74,22 @@ class Prefs(ctx: Context) {
         set(v) = sp.edit().putBoolean("max_30fps", v).apply()
     fun hlsLimits() = dk.pennico.tabcast.core.HlsFilter.Limits(maxHeight, if (max30fps) 30 else 60, h264Only)
 
+    /**
+     * 0.5.4: mirroring test options (Settings › Advanced), for a device check that tells the causes of a lost encoder
+     * apart without a new build. The encoder's first settings set ("full", "realtime" = no CBR, "minimal").
+     */
+    var mirrorTier: String
+        get() = sp.getString("mirror_tier", null)?.takeIf { it in dk.pennico.tabcast.mirror.MirrorEncoder.TIERS } ?: "full"
+        set(v) = sp.edit().putString("mirror_tier", v).apply()
+    /** Never change the encoder's settings while it runs (no key-frame or bitrate requests). */
+    var mirrorNoSettingChanges: Boolean
+        get() = sp.getBoolean("mirror_no_params", false)
+        set(v) = sp.edit().putBoolean("mirror_no_params", v).apply()
+    /** On a still screen, give the encoder the last picture again a few times a second. */
+    var mirrorRefeed: Boolean
+        get() = sp.getBoolean("mirror_refeed", false)
+        set(v) = sp.edit().putBoolean("mirror_refeed", v).apply()
+
     var defaultDevice: String?
         get() = sp.getString("default_device", null)
         set(v) = sp.edit().putString("default_device", v).apply()

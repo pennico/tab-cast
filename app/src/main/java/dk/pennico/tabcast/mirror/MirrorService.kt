@@ -21,6 +21,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -38,6 +39,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.R
+import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.tvlink.TvLink
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -111,20 +113,19 @@ class MirrorService : Service() {
     private var overlay: View? = null
     private var wake: PowerManager.WakeLock? = null
     private var startedAt = 0L
-    private var lastQueuedNs = 0L
     private var lastImageAt = 0L
-    @Volatile private var needKey = true
-    /** The frames since the last key frame: sent again when the TV needs a key frame while the screen is still. */
-    private val gop = ArrayList<Pair<ByteArray, Long>>()
-    private var drops = 0
-    private var sent = 0L
-    private var sentBytes = 0L
+    /** 0.5.4: the frames to the TV: live, or sent again from the last key frame when the TV asks on a still screen. */
+    private val frames = MirrorFrames(TvLink::mirrorVideo, TvLink::mirrorVideoSure, { TvLink.mirrorBacklog })
+    /** The mirroring test options (Settings › Advanced), read at the start. */
+    private var tier = MirrorEncoder.TIERS[0]
+    private var requests = EncoderRequests()
+    /** 0.5.4: the newest picture from the screen until the encoder takes it (the last change is never lost). */
+    private var pictures = LatestPicture<Picture>(30_000_000L) { it.img.close() }
     private var notTvMirror = 0
     /** The current picture box (the encoder's size) and the screen's place in it. */
     private var boxW = W
     private var boxH = H
     private var fitted = intArrayOf(W, H, 0, 0)
-    private var frameGapNs = 30_000_000L
     private var bitrate = BITRATE
     private val recovery = MirrorRecovery(LEVELS.size)
     private var encoderSince = 0L
@@ -170,13 +171,7 @@ class MirrorService : Service() {
             else android.util.DisplayMetrics().also { @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(it) }.let { it.widthPixels to it.heightPixels }
     }
 
-    /** The screen's shape inside the box (landscape fills it; portrait gets bars), even sizes for 4:2:0: w, h, x, y. */
-    private fun fit(sw: Int, sh: Int): IntArray {
-        val scale = minOf(boxW.toDouble() / sw, boxH.toDouble() / sh)
-        val aw = (sw * scale).toInt() and 1.inv()
-        val ah = (sh * scale).toInt() and 1.inv()
-        return intArrayOf(aw, ah, ((boxW - aw) / 2) and 1.inv(), ((boxH - ah) / 2) and 1.inv())
-    }
+    private fun fit(sw: Int, sh: Int): IntArray = CaptureGeometry.fit(sw, sh, boxW, boxH)
 
     private var shownSize = 0 to 0
 
@@ -195,8 +190,11 @@ class MirrorService : Service() {
         }
     }
 
-    /** The same VirtualDisplay, resized for [size] in the current box, onto a new ImageReader (Android 14: never a second VD). */
-    private fun recapture(size: Pair<Int, Int>): Boolean {
+    /**
+     * The same VirtualDisplay, resized for [size] in the current box, onto a new ImageReader (Android 14: never a second
+     * VD). [askKey]: a key frame for the new shape (not for a new encoder: it starts with one).
+     */
+    private fun recapture(size: Pair<Int, Int>, askKey: Boolean = true): Boolean {
         val v = vd ?: return false
         return try {
             val f = fit(size.first, size.second)
@@ -204,34 +202,63 @@ class MirrorService : Service() {
             val r = newReader(f)
             v.resize(f[0], f[1], resources.displayMetrics.densityDpi)
             v.surface = r.surface
+            pictures.clear() // the old reader's pictures go with it
             runCatching { old?.close() }
             shownSize = size
-            needKey = true; enc?.requestKeyFrame()
+            // A fresh picture after the turn (the stream itself stays decodable: nothing is held back).
+            if (askKey) askKeyFrame()
             true
         } catch (e: Exception) { AppLog.e("mirror: resizing the capture", e); false }
     }
 
+    /** A picture from the capture, open until the encoder has taken it, and where it goes in the box. */
+    private class Picture(val img: Image, val w: Int, val h: Int, val x: Int, val y: Int)
+
     private fun newReader(f: IntArray): ImageReader {
         val (aw, ah, x0, y0) = f
         fitted = f
-        val r = ImageReader.newInstance(aw, ah, PixelFormat.RGBA_8888, 3)
+        // 4: the capture keeps going while up to two pictures wait here (the newest skipped one and, with the
+        // re-feed test option, the last one taken).
+        val r = ImageReader.newInstance(aw, ah, PixelFormat.RGBA_8888, 4)
         reader = r
         r.setOnImageAvailableListener({ rd ->
+            if (stopping || reader !== rd) return@setOnImageAvailableListener
             val img = try { rd.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
-            try {
-                val now = System.nanoTime()
-                lastImageAt = SystemClock.elapsedRealtime()
-                // At most the encoder's frame rate (the screen may refresh at 60). No encoder (being made again): skipped.
-                val e = enc
-                if (e != null && now - lastQueuedNs >= frameGapNs) {
-                    val pl = img.planes[0]
-                    if (e.offer(pl.buffer, pl.rowStride, aw, ah, x0, y0, now / 1000)) lastQueuedNs = now
-                }
-            } catch (ex: Exception) {
-                AppLog.e("mirror: frame", ex)
-            } finally { runCatching { img.close() } }
+            lastImageAt = SystemClock.elapsedRealtime()
+            // At most the encoder's frame rate (the screen may refresh at 60), and only when it has a free input
+            // buffer; a picture that can't go now waits for its slot (0.5.4: it may be the last change before a still
+            // screen).
+            scheduleRetry(pictures.arrived(Picture(img, aw, ah, x0, y0), System.nanoTime(), ::offer))
         }, h)
         return r
+    }
+
+    private fun offer(p: Picture): LatestPicture.Offer {
+        val e = enc ?: return LatestPicture.Offer.BUSY // a new encoder is being made: it gets the picture
+        return try {
+            val pl = p.img.planes[0]
+            e.offer(pl.buffer, pl.rowStride, p.w, p.h, p.x, p.y, System.nanoTime() / 1000)
+        } catch (ex: Exception) { AppLog.e("mirror: frame", ex); LatestPicture.Offer.BAD }
+    }
+
+    private val retry = Runnable { if (!stopping) scheduleRetry(pictures.retry(System.nanoTime(), ::offer)) }
+
+    /** [inNs] from [LatestPicture]: > 0 = offer the waiting picture again then; 0 = when the encoder is ready. */
+    private fun scheduleRetry(inNs: Long) {
+        h.removeCallbacks(retry)
+        if (inNs > 0) h.postDelayed(retry, (inNs + 999_999) / 1_000_000)
+    }
+
+    /** The encoder freed an input buffer: a waiting picture can go (at its frame slot). */
+    private fun inputFree() { if (pictures.waiting) retry.run() }
+
+    /** Test option: on a still screen the last picture goes to the encoder again, [REFEED_MS] apart. */
+    private val refeed = object : Runnable {
+        override fun run() {
+            if (stopping) return
+            pictures.refeed(System.nanoTime(), REFEED_MS * 1_000_000, ::offer)
+            h.postDelayed(this, REFEED_MS)
+        }
     }
 
     /** An encoder at [level], or null when none can be made there (logged). */
@@ -239,7 +266,7 @@ class MirrorService : Service() {
         val l = LEVELS[level]
         val names = runCatching { l.names() }.getOrDefault(emptyList())
         if (names.isEmpty()) { AppLog.i("mirror: no ${l.label} VP8 encoder on this tablet"); return null }
-        return try { MirrorEncoder(l.w, l.h, l.bitrate, l.fps, names, h, ::send, ::encoderLost, nextPtsUs) }
+        return try { MirrorEncoder(l.w, l.h, l.bitrate, l.fps, names, h, ::send, ::encoderLost, nextPtsUs, tier, ::inputFree) }
         catch (ex: Exception) { AppLog.i("mirror: no ${l.label} encoder now (${ex.message})"); null }
     }
 
@@ -270,19 +297,22 @@ class MirrorService : Service() {
         AppLog.i("mirror: encoder back: ${n.name} (${LEVELS[recovery.level].label}, ${n.w}x${n.h} ${n.fps} fps)")
     }
 
-    /** Takes [e] into the pipeline: a new box size goes to the TV and the capture; the TV gets a key frame first. */
+    /**
+     * Takes [e] into the pipeline: a new box size goes to the TV and the capture. Its first frame is a key frame (a new
+     * encoder always starts with one, so it isn't asked for); a picture that waited for it goes in at once.
+     */
     private fun use(e: MirrorEncoder) {
         enc = e
         encoderSince = SystemClock.elapsedRealtime()
-        frameGapNs = 1_000_000_000L / e.fps - 3_000_000L
+        pictures.gapNs = 1_000_000_000L / e.fps - 3_000_000L
         bitrate = LEVELS[recovery.level].bitrate
-        gop.clear(); needKey = true
+        frames.reset()
         if (e.w != boxW || e.h != boxH) {
             boxW = e.w; boxH = e.h
             TvLink.mirrorStart(boxW, boxH, RATE, 2) // the TV starts its picture again at the new size
-            recapture(screenSize())
+            recapture(screenSize(), askKey = false)
         }
-        e.requestKeyFrame()
+        h.post(retry)
     }
 
     /**
@@ -309,6 +339,13 @@ class MirrorService : Service() {
 
     private fun begin(p: MediaProjection) {
         val (sw, sh) = screenSize()
+        val prefs = TabCastApp.prefs
+        tier = prefs.mirrorTier
+        requests = EncoderRequests(setParameters = !prefs.mirrorNoSettingChanges)
+        pictures = LatestPicture(pictures.gapNs, keepLast = prefs.mirrorRefeed) { it.img.close() }
+        if (tier != MirrorEncoder.TIERS[0] || !requests.setParameters || prefs.mirrorRefeed)
+            AppLog.i("mirror: test options: settings from \"$tier\", setting changes ${if (requests.setParameters) "on" else "off"}, " +
+                "re-feed of a still picture ${if (prefs.mirrorRefeed) "on" else "off"}")
         val e = firstEncoder() ?: run {
             AppLog.i("mirror: no VP8 encoder works")
             _state.value = State(note = BUSY); finish("no encoder", tell = BUSY); return
@@ -332,27 +369,46 @@ class MirrorService : Service() {
         _state.value = State(running = true, tv = TvLink.state.value.tvName, sound = sound)
         AppLog.i("mirror: started, screen ${sw}x$sh → ${aw}x$ah in ${boxW}x$boxH, sound ${if (sound) "on" else "off (no permission)"}")
         h.postDelayed(tick, 1000)
+        if (prefs.mirrorRefeed) h.postDelayed(refeed, REFEED_MS)
     }
 
+    /** An encoded frame: on to the TV ([MirrorFrames]); after a drop on the Wi-Fi the next ones wait for a key frame. */
     private fun send(data: ByteArray, key: Boolean, ptsUs: Long) {
-        if (key) { gop.clear(); needKey = false }
-        if (needKey) return // after a dropped frame the next ones can't be decoded: wait for the key frame
-        gop += data to ptsUs
-        if (gop.size > 90) gop.clear()
-        if (!TvLink.mirrorVideo(data, key, ptsUs)) {
-            drops++
-            needKey = true
-            enc?.requestKeyFrame()
-        }
-        sent++; sentBytes += data.size
+        if (frames.encoded(data, key, ptsUs)) askKeyFrame()
     }
 
-    /** The TV needs a key frame: the encoder makes one with the next picture; on a still screen, send the last ones again. */
+    /**
+     * The encoder is asked for a key frame (at most about once a second, see [EncoderRequests]; one wanted sooner is
+     * asked for then). With setting changes off it never is: the encoder's own key-frame interval brings one.
+     */
+    private fun askKeyFrame() {
+        h.removeCallbacks(askKeyLater)
+        val inMs = requests.keyFrameIn(SystemClock.elapsedRealtime())
+        if (inMs == 0L) enc?.requestKeyFrame() else if (inMs > 0) h.postDelayed(askKeyLater, inMs)
+    }
+
+    private val askKeyLater = Runnable { if (!stopping && frames.needKey) askKeyFrame() }
+
+    /**
+     * The TV needs a key frame (0.6.1 TVs ask again about once a second while they wait): every ask is answered, at
+     * most about once a second. On a still screen the frames since the last key frame go again, through the link's
+     * queue that drops nothing ([MirrorFrames.replay]); on a moving screen the encoder makes a key frame.
+     */
     private fun keyframeWanted() {
-        if (stopping) return
-        val e = enc ?: return // a new encoder starts with a key frame anyway
-        if (SystemClock.elapsedRealtime() - lastImageAt < 300 || gop.isEmpty()) { e.requestKeyFrame(); needKey = true; return }
-        for ((i, f) in gop.withIndex()) TvLink.mirrorVideo(f.first, i == 0, f.second)
+        if (stopping || enc == null) return // a new encoder starts with a key frame anyway
+        when (requests.tvAsks(SystemClock.elapsedRealtime(), lastImageAt, frames.canReplay)) {
+            EncoderRequests.Answer.REPLAY -> if (frames.replay()) {
+                AppLog.i("mirror: the TV asked for a key frame: sending the ${frames.kept} frames since the last one again")
+                h.removeCallbacks(replayStep); replayStep.run()
+            }
+            EncoderRequests.Answer.KEY_FRAME -> askKeyFrame()
+            EncoderRequests.Answer.WAIT, EncoderRequests.Answer.NONE -> {}
+        }
+    }
+
+    /** A replay goes a few frames every [REPLAY_STEP_MS], so the TV's short picture queue keeps up. */
+    private val replayStep = object : Runnable {
+        override fun run() { if (!stopping && frames.step()) h.postDelayed(this, REPLAY_STEP_MS) }
     }
 
     private var lastSent = 0L
@@ -372,15 +428,16 @@ class MirrorService : Service() {
             // The TV left the mirror view (Back / Stop on the TV or the web remote).
             notTvMirror = if (SystemClock.elapsedRealtime() - startedAt > 4000 && t.mode != "mirror") notTvMirror + 1 else 0
             if (notTvMirror >= 3) { finish("the TV stopped showing it"); return }
-            val fps = (sent - lastSent).toDouble()
-            val kbps = ((sentBytes - lastBytes) * 8 / 1000).toInt()
-            lastSent = sent; lastBytes = sentBytes
+            val fps = (frames.sent - lastSent).toDouble()
+            val kbps = ((frames.sentBytes - lastBytes) * 8 / 1000).toInt()
+            lastSent = frames.sent; lastBytes = frames.sentBytes
             _state.value = _state.value.copy(fps = fps, kbps = kbps)
             val secs = (SystemClock.elapsedRealtime() - startedAt) / 1000
             if (secs % 30 == 0L) AppLog.i("mirror: ${secs}s, $fps fps, $kbps kbit/s, ${framesBefore + (enc?.frames ?: 0)} frames" +
-                " (${enc?.name ?: "no encoder"}), $drops dropped on the Wi-Fi, backlog ${TvLink.mirrorBacklog}")
+                " (${enc?.name ?: "no encoder"}), ${frames.drops} dropped on the Wi-Fi, backlog ${TvLink.mirrorBacklog}")
             // A Wi-Fi that can't keep up: lower the bitrate once.
-            if (drops > 10 && enc != null) { enc?.setBitrate(bitrate / 2); AppLog.i("mirror: Wi-Fi behind ($drops frames dropped); bitrate halved"); drops = -1_000_000 }
+            val e = enc ?: return
+            requests.lowerBitrate(frames.drops, bitrate)?.let { e.setBitrate(it); AppLog.i("mirror: Wi-Fi behind (${frames.drops} frames dropped); bitrate halved") }
         }
     }
 
@@ -468,6 +525,7 @@ class MirrorService : Service() {
         runCatching { unregisterReceiver(screenOff) }
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displays) }
         h.removeCallbacksAndMessages(null)
+        pictures.clear()
         runCatching { vd?.release() }
         runCatching { reader?.close() }
         enc?.release(); enc = null
@@ -520,3 +578,7 @@ private const val RATE = 48_000
 /** 20 ms of 48 kHz stereo 16-bit sound. */
 private const val CHUNK = RATE / 50 * 4
 private const val CHUNK_US = 20_000L
+/** A replay of the frames since the last key frame: 3 frames this often (~100 a second; the TV queues at most 10). */
+private const val REPLAY_STEP_MS = 30L
+/** The re-feed test option: the last picture again after this long without a new one (5 a second). */
+private const val REFEED_MS = 200L

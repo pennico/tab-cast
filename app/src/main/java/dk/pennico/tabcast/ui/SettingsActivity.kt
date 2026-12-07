@@ -138,6 +138,25 @@ class SettingsActivity : AppCompatActivity() {
             addView(switch("Update every week", p.ytdlpAutoUpdate) { p.ytdlpAutoUpdate = it })
             addView(button("Update now", outlined = true) { updateYt() })
 
+            // 0.5.4: switches for a device check of "Mirror screen" (why the tablet's video encoder gets lost), so it
+            // needs no new build. Off by default; they apply from the next Mirror screen.
+            addView(header("Mirroring test options"))
+            addView(text("Only for testing Mirror screen when the picture keeps stopping. Leave them as they are " +
+                "otherwise. They apply from the next Mirror screen.", 14f))
+            val tiers = dk.pennico.tabcast.mirror.MirrorEncoder.TIERS
+            val tierLabels = listOf("Full (constant bitrate, the default)", "Real-time (no constant bitrate)", "Minimal")
+            fun tierText() = "Encoder settings: ${tierLabels[tiers.indexOf(p.mirrorTier)]}"
+            lateinit var tierBtn: com.google.android.material.button.MaterialButton
+            tierBtn = button(tierText(), outlined = true) {
+                dialog("Encoder settings").setSingleChoiceItems(tierLabels.toTypedArray(), tiers.indexOf(p.mirrorTier)) { d, i ->
+                    p.mirrorTier = tiers[i]; tierBtn.text = tierText(); d.dismiss()
+                }.show()
+            }
+            addView(tierBtn)
+            addView(switch("Never change the encoder's settings while it runs (no key-frame or bitrate requests)",
+                p.mirrorNoSettingChanges) { p.mirrorNoSettingChanges = it })
+            addView(switch("On a still screen, send the last picture again 5 times a second", p.mirrorRefeed) { p.mirrorRefeed = it })
+
             addView(header("Site rules"))
             addView(text("Your own recipes for sites where catching or yt-dlp isn't enough.", 14f))
             addView(button("Edit my site rules", outlined = true) { startActivity(Intent(this@SettingsActivity, RulesActivity::class.java)) })

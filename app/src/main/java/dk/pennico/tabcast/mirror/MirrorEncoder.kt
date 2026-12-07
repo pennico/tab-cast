@@ -45,10 +45,15 @@ object Yuv {
  * a turn the capture times jump by seconds, and the tablet's hardware encoder was lost right after such jumps. The TV
  * shows each picture as it arrives, so it needs no capture times. When the encoder is lost, the log line also has
  * the gap before the last picture and the last setting change, to tell the causes apart on the device.
+ *
+ * [firstTier] (a mirroring test option): the first settings set to try ("full", "realtime" without CBR, "minimal"),
+ * so a device check can rule CBR in or out without a new build. [onInput]: the codec freed an input buffer (a picture
+ * that waits can go now).
  */
 class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: Int, names: List<String>,
                     private val handler: Handler, private val onFrame: (ByteArray, Boolean, Long) -> Unit,
-                    private val onLost: (MirrorEncoder, String) -> Unit, startPtsUs: Long = 0L) {
+                    private val onLost: (MirrorEncoder, String) -> Unit, startPtsUs: Long = 0L,
+                    private val firstTier: String = TIERS[0], private val onInput: () -> Unit = {}) {
     val codec: MediaCodec
     val name: String
     /** Which settings the codec took: "full" (CBR + real-time), "realtime" (no CBR) or "minimal". */
@@ -70,8 +75,8 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
     /** The timestamp the next picture gets (see the class note); a new encoder after a loss starts here. */
     @Volatile var nextPtsUs = startPtsUs; private set
     private val frameUs = 1_000_000L / fps
-    /** Capture time of the last queued picture and the gap before it (µs), for the loss log line. */
-    private var lastCaptureUs = -1L
+    /** When the last picture was queued and the gap before it (µs), for the loss log line. */
+    private var lastInputUs = -1L
     private var lastGapUs = 0L
     /** The last setParameters call and when it was made (System.nanoTime), for the loss log line. */
     private var lastParam = ""
@@ -79,7 +84,7 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
     private var badPictures = 0
 
     private val callback = object : MediaCodec.Callback() {
-        override fun onInputBufferAvailable(c: MediaCodec, index: Int) { if (!lost) free.addLast(index) }
+        override fun onInputBufferAvailable(c: MediaCodec, index: Int) { if (!lost) { free.addLast(index); onInput() } }
 
         override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             if (lost) return
@@ -153,7 +158,7 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
             if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
         }
         var last: Exception? = null
-        for (tier in listOf("full", "realtime", "minimal")) {
+        for (tier in TIERS.dropWhile { it != firstTier }.ifEmpty { TIERS }) {
             try { c.configure(format(tier), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE); settings = tier; last = null; break }
             catch (e: Exception) { last = e; c.reset(); c.setCallback(callback, handler) }
         }
@@ -165,19 +170,19 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
 
     /**
      * Converts an RGBA picture ([pw] x [ph], [rowStride] bytes per row) into a free input buffer at (x, y), black
-     * around it, and queues it at the next evenly spaced timestamp ([captureUs], when the screen made the picture, is
-     * for the log only). False when the encoder has no free buffer (the frame is skipped: it is still busy), or is
-     * gone.
+     * around it, and queues it at the next evenly spaced timestamp ([nowUs], when it is queued, is for the log only).
+     * BUSY when the encoder has no free buffer (it is still busy with the last ones) or is gone (a new one comes or
+     * mirroring ends); BAD when the picture can't be converted.
      */
-    fun offer(rgba: ByteBuffer, rowStride: Int, pw: Int, ph: Int, x: Int, y: Int, captureUs: Long): Boolean {
-        if (lost) return false
+    fun offer(rgba: ByteBuffer, rowStride: Int, pw: Int, ph: Int, x: Int, y: Int, nowUs: Long): LatestPicture.Offer {
+        if (lost) return LatestPicture.Offer.BUSY
         val ptsUs = nextPtsUs
-        val idx = free.removeFirstOrNull() ?: return false
+        val idx = free.removeFirstOrNull() ?: return LatestPicture.Offer.BUSY
         val ySize = stride * slice
         val size = ySize * 3 / 2
         try {
-            val buf = codec.getInputBuffer(idx) ?: run { codec.queueInputBuffer(idx, 0, 0, ptsUs, 0); return false }
-            if (buf.capacity() < size) { lose("its input buffer holds ${buf.capacity()} B, a picture needs $size"); return false }
+            val buf = codec.getInputBuffer(idx) ?: run { codec.queueInputBuffer(idx, 0, 0, ptsUs, 0); return LatestPicture.Offer.BUSY }
+            if (buf.capacity() < size) { lose("its input buffer holds ${buf.capacity()} B, a picture needs $size"); return LatestPicture.Offer.BUSY }
             val st = staging
             val u = st.at(ySize)
             val v = if (planar) st.at(ySize + (stride / 2) * (slice / 2)) else st.at(ySize + 1)
@@ -188,16 +193,16 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
             if (ns < 0) {
                 codec.queueInputBuffer(idx, 0, 0, ptsUs, 0)
                 if (badPictures++ % 300 == 0) AppLog.i("mirror: convert failed ($ns) ${pw}x$ph into ${w}x$h (${badPictures}x)")
-                return false
+                return LatestPicture.Offer.BAD
             }
             buf.clear()
             buf.put(st.duplicate().apply { clear(); limit(size) })
             codec.queueInputBuffer(idx, 0, size, ptsUs, 0)
             nextPtsUs = ptsUs + frameUs
-            lastGapUs = if (lastCaptureUs < 0) 0 else captureUs - lastCaptureUs
-            lastCaptureUs = captureUs
-            return true
-        } catch (e: Exception) { lose("input: ${describe(e)}"); return false }
+            lastGapUs = if (lastInputUs < 0) 0 else nowUs - lastInputUs
+            lastInputUs = nowUs
+            return LatestPicture.Offer.QUEUED
+        } catch (e: Exception) { lose("input: ${describe(e)}"); return LatestPicture.Offer.BUSY }
     }
 
     fun requestKeyFrame() = setParam("key frame") { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
@@ -217,8 +222,11 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
         free.clear()
         val m = metrics()
         release(wait = false)
-        val param = if (lastParamAtNs == 0L) "none" else "$lastParam ${(System.nanoTime() - lastParamAtNs) / 1_000_000} ms before"
-        val where = "settings $settings, gap before the last picture ${lastGapUs / 1000} ms, last setting change: $param"
+        val nowNs = System.nanoTime()
+        val param = if (lastParamAtNs == 0L) "none" else "$lastParam ${(nowNs - lastParamAtNs) / 1_000_000} ms before"
+        val input = if (lastInputUs < 0) "no picture yet" else
+            "last picture ${(nowNs / 1000 - lastInputUs) / 1000} ms before (after a gap of ${lastGapUs / 1000} ms)"
+        val where = "settings $settings, $input, last setting change: $param"
         onLost(this, if (m.isEmpty()) "$why; $where" else "$why; $where; codec record: $m")
     }
 
@@ -238,6 +246,8 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
 
     companion object {
         const val MIME = MediaFormat.MIMETYPE_VIDEO_VP8
+        /** The settings sets, from the most asked for (see [configure]). */
+        val TIERS = listOf("full", "realtime", "minimal")
         val PREFERRED = listOf("OMX.Exynos.VP8.Encoder", "c2.android.vp8.encoder", "OMX.google.vp8.encoder")
 
         private fun encoders() = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder && MIME in it.supportedTypes }
