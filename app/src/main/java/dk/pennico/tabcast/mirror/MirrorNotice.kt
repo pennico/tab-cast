@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dk.pennico.tabcast.mirror
+
+/**
+ * 0.5.4: what the tablet tells the user when Mirror screen can't start or ends without the user stopping it: what
+ * happened and the next step, in plain words. Before, a start that failed (after the "open what you want to show" toast)
+ * and stops such as a dropped TV link were only in the log, so the user thought the tablet was still mirroring.
+ * Pure, so it is unit-tested.
+ */
+object MirrorNotice {
+    /** Android's "start casting?" question was cancelled (or answered without a capture token). */
+    const val CONSENT_REFUSED = "Mirroring needs Android's permission to capture the screen. Tap Mirror screen again " +
+        "and choose Start when Android asks."
+    const val LINK_LOST = "The connection to Tab Cast TV was lost"
+    const val CAPTURE_ENDED = "Android ended the screen capture"
+    const val TV_LEFT = "The TV left the mirrored picture"
+    const val PIPELINE = "Something went wrong while mirroring"
+    const val SERVICE_ENDED = "Android closed the mirroring"
+
+    /** The first line: [started] = the picture was already going to the TV. */
+    fun title(started: Boolean) = if (started) "Mirroring stopped" else "Mirror screen couldn't start"
+
+    /** Why the start failed, from Android's exception (its message can be long and technical: cut short). */
+    fun startFailed(e: Throwable): String =
+        "Android didn't let Tab Cast capture the screen (" + (e.message?.take(120) ?: e.javaClass.simpleName) + ")"
+
+    /** What to do next, for the text of a stop or a failed start. */
+    fun nextStep(text: String, started: Boolean): String = when {
+        text == MirrorService.BUSY -> "Close the app that plays video, then try Mirror screen again."
+        text == LINK_LOST -> "Check that the TV is on and shows Tab Cast TV, then try Mirror screen again."
+        text == TV_LEFT -> "Tap Mirror screen again to show the tablet on the TV."
+        !started -> "Tap Mirror screen again and choose Start when Android asks; Tab Cast's log has the details."
+        else -> "Try Mirror screen again; Tab Cast's log has the details."
+    }
+
+    /** The toast: the title, what happened and the next step. */
+    fun toast(text: String, started: Boolean) = "${title(started)}. $text. ${nextStep(text, started)}"
+}

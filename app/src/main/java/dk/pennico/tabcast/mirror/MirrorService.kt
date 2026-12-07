@@ -61,7 +61,7 @@ import kotlinx.coroutines.flow.StateFlow
  */
 class MirrorService : Service() {
     data class State(val running: Boolean = false, val tv: String? = null, val fps: Double = 0.0, val kbps: Int = 0,
-                     val sound: Boolean = false, val note: String? = null)
+                     val sound: Boolean = false)
 
     companion object {
         private const val CH = "mirroring"
@@ -99,7 +99,7 @@ class MirrorService : Service() {
     private val thread = HandlerThread("mirror").apply {
         setUncaughtExceptionHandler { _, ex ->
             AppLog.e("mirror: the pipeline failed", ex)
-            Handler(mainLooper).post { finish("an error in the pipeline (${ex.javaClass.simpleName})") }
+            Handler(mainLooper).post { finish("an error in the pipeline (${ex.javaClass.simpleName})", tell = MirrorNotice.PIPELINE) }
         }
         start()
     }
@@ -152,13 +152,17 @@ class MirrorService : Service() {
                 ?: error("no screen capture")
             mp = p
             p.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() { h.post { finish("Android ended the screen capture") } }
+                // The power button can also end the capture (the screen-off receiver may come second): no message then.
+                override fun onStop() { h.post {
+                    if (getSystemService(PowerManager::class.java).isInteractive) finish("Android ended the screen capture", tell = MirrorNotice.CAPTURE_ENDED)
+                    else finish("the screen was turned off (capture ended)")
+                } }
             }, h)
             h.post { begin(p) }
         } catch (e: Exception) {
             AppLog.e("mirror: can't start", e)
-            _state.value = State(note = "Can't mirror: ${e.message}")
-            finish("start failed")
+            // MirrorActivity has already said "open what you want to show" and stepped aside: say it didn't start.
+            finish("start failed", tell = MirrorNotice.startFailed(e))
         }
         return START_NOT_STICKY
     }
@@ -348,7 +352,7 @@ class MirrorService : Service() {
                 "re-feed of a still picture ${if (prefs.mirrorRefeed) "on" else "off"}")
         val e = firstEncoder() ?: run {
             AppLog.i("mirror: no VP8 encoder works")
-            _state.value = State(note = BUSY); finish("no encoder", tell = BUSY); return
+            finish("no encoder", tell = BUSY); return
         }
         boxW = e.w; boxH = e.h
         use(e)
@@ -424,10 +428,11 @@ class MirrorService : Service() {
 
         private fun check() {
             val t = TvLink.state.value
-            if (!TvLink.connected) { finish("the TV link dropped"); return }
+            if (!TvLink.connected) { finish("the TV link dropped", tell = MirrorNotice.LINK_LOST); return }
             // The TV left the mirror view (Back / Stop on the TV or the web remote).
             notTvMirror = if (SystemClock.elapsedRealtime() - startedAt > 4000 && t.mode != "mirror") notTvMirror + 1 else 0
-            if (notTvMirror >= 3) { finish("the TV stopped showing it"); return }
+            // Someone at the TV did it: the tablet is told, the TV isn't (it shows what they chose).
+            if (notTvMirror >= 3) { finish("the TV stopped showing it", tell = MirrorNotice.TV_LEFT, tellTv = false); return }
             val fps = (frames.sent - lastSent).toDouble()
             val kbps = ((frames.sentBytes - lastBytes) * 8 / 1000).toInt()
             lastSent = frames.sent; lastBytes = frames.sentBytes
@@ -514,14 +519,18 @@ class MirrorService : Service() {
 
     // --------------------------------------------------------------------------------------------------- the end
 
-    /** Ends mirroring. [tell]: plain words for the user, shown on the tablet (toast + notification) and the TV. */
-    private fun finish(why: String, tell: String? = null) {
+    /**
+     * Ends mirroring. [tell]: plain words for the user, shown on the tablet (toast + notification) and, with [tellTv],
+     * the TV. Every stop the user didn't ask for (Stop, the power button) has one (0.5.4: before, a failed start, a
+     * dropped link or a pipeline error ended it with only a log line).
+     */
+    private fun finish(why: String, tell: String? = null, tellTv: Boolean = true) {
         if (stopping) return
         stopping = true
         val secs = if (startedAt == 0L) 0 else (SystemClock.elapsedRealtime() - startedAt) / 1000
         AppLog.i("mirror: stopped ($why) after $secs s, ${framesBefore + (enc?.frames ?: 0)} frames, ${recovery.lostTotal} encoder(s) lost")
         TvLink.onKeyframeWanted = null
-        TvLink.mirrorStop(tell)
+        TvLink.mirrorStop(tell?.takeIf { tellTv })
         runCatching { unregisterReceiver(screenOff) }
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displays) }
         h.removeCallbacksAndMessages(null)
@@ -534,28 +543,30 @@ class MirrorService : Service() {
         // On the main thread, after keepAwake's own post (which checks [stopping]).
         Handler(mainLooper).post { overlay?.let { v -> runCatching { getSystemService(WindowManager::class.java).removeView(v) } }; overlay = null }
         wake?.takeIf { it.isHeld }?.release()
-        _state.value = State(note = tell ?: if (why == "Stop" || why.startsWith("the screen")) null else "Mirroring stopped: $why")
+        _state.value = State()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        tell?.let { tellUser(it) }
+        tell?.let { tellUser(it, started = startedAt != 0L) }
         stopSelf()
     }
 
     override fun onDestroy() {
-        if (!stopping) finish("service ended")
+        if (!stopping) finish("service ended", tell = MirrorNotice.SERVICE_ENDED)
         thread.quitSafely()
         super.onDestroy()
     }
 
-    /** 0.5.2: why mirroring ended, where the user looks: a toast now and a notification that stays. */
-    private fun tellUser(text: String) {
-        Handler(mainLooper).post { runCatching { Toast.makeText(applicationContext, "Mirroring stopped. $text.", Toast.LENGTH_LONG).show() } }
+    /**
+     * 0.5.2: why mirroring ended, where the user looks: a toast now and a notification that stays. [started] = false:
+     * it never got going (0.5.4), so the words say it couldn't start.
+     */
+    private fun tellUser(text: String, started: Boolean) {
+        Handler(mainLooper).post { runCatching { Toast.makeText(applicationContext, MirrorNotice.toast(text, started), Toast.LENGTH_LONG).show() } }
         runCatching {
             getSystemService(NotificationManager::class.java).notify(ID + 1, NotificationCompat.Builder(this, CH)
                 .setSmallIcon(R.drawable.ic_cast)
-                .setContentTitle("Mirroring stopped")
+                .setContentTitle(MirrorNotice.title(started))
                 .setContentText("$text.")
-                .setStyle(NotificationCompat.BigTextStyle().bigText("$text. " + if (text == BUSY)
-                    "Close the app that plays video, then try Mirror screen again." else "Try Mirror screen again; Tab Cast's log has the details."))
+                .setStyle(NotificationCompat.BigTextStyle().bigText("$text. " + MirrorNotice.nextStep(text, started)))
                 .setAutoCancel(true)
                 .build())
         }

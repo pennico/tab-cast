@@ -39,6 +39,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var ytStatus: TextView
     private lateinit var updStatus: TextView
     private lateinit var updBtn: com.google.android.material.button.MaterialButton
+    private lateinit var darkenBtn: com.google.android.material.button.MaterialButton
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,6 +60,11 @@ class SettingsActivity : AppCompatActivity() {
             addView(header("TV"))
             addView(button("TVs…", outlined = true) { startActivity(Intent(this@SettingsActivity, DevicesActivity::class.java)) })
             addView(button("Let Tab Cast keep running with the screen off", outlined = true) { batteryExemption() })
+
+            // 0.5.4: Mirror screen asks for this only once; here it can be allowed later (or again, e.g. after a reinstall).
+            addView(header("Mirror screen"))
+            darkenBtn = button(darkenText(), outlined = true) { overlaySettings() }
+            addView(darkenBtn)
         }
         advanced.apply {
             addView(header("Files on the TV"))
@@ -189,6 +195,15 @@ class SettingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         TabletUpdates.check(this) // at most once a day by itself
+        darkenBtn.text = darkenText() // back from Android's page
+    }
+
+    private fun darkenText() = "Darken the tablet while mirroring (display over other apps): " +
+        if (Settings.canDrawOverlays(this)) "allowed" else "not allowed"
+
+    private fun overlaySettings() {
+        runCatching { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
+            .onFailure { info("Not on this tablet", "Allow \"display over other apps\" for Tab Cast in Android's Settings › Apps.") }
     }
 
     private fun showUpdate(s: TabletUpdates.State) {
