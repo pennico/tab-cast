@@ -97,6 +97,19 @@ dependencies {
 
     // yt-dlp on Android (Python 3.12 + QuickJS, armeabi-v7a included), GPL-3.0 wrapper around Unlicense yt-dlp.
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    constraints {
+        // youtubedl-android 0.18.1 asks for old versions with published advisories (Jackson 2.11, Commons Compress
+        // 1.12, Commons IO 2.5). Tab Cast hands them no outside input (Jackson only read GitHub's release list, Commons
+        // Compress unpacks the zips inside the APK), but scanners flag the APK, so newer ones are used.
+        // Revert this block alone if yt-dlp's first-start unpack or its update stops working on the tablet.
+        val why = "known advisories in the version youtubedl-android asks for"
+        for (m in listOf("jackson-databind", "jackson-core", "jackson-annotations"))
+            implementation("com.fasterxml.jackson.core:$m") { version { require("2.18.12") }; because(why) }
+        implementation("org.apache.commons:commons-compress") { version { require("1.27.1") }; because(why) }
+        implementation("commons-io:commons-io") { version { require("2.18.0") }; because(why) }
+        // Commons Compress 1.26+ brings Commons Lang; older ones have an advisory too.
+        implementation("org.apache.commons:commons-lang3") { version { require("3.18.0") }; because(why) }
+    }
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
