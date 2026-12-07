@@ -55,6 +55,8 @@ class BrowserActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_URL = "url"
         const val EXTRA_YTDLP_FAILED = "ytdlp_failed"
+        /** Menu items about the page shown: add it, yt-dlp, ad blocking, open on the TV (twice), share. */
+        private val PAGE_ITEMS = intArrayOf(2, 3, 12, 9, 10, 7)
         private const val KEY_RENDERER_GONE = "renderer_gone"
         private const val KEY_RENDERER_CRASHED = "renderer_crashed"
         private const val KEY_RENDERER_DEATHS = "renderer_deaths"
@@ -241,7 +243,7 @@ class BrowserActivity : AppCompatActivity() {
             }
         }
         lcd = Lcd(this).apply {
-            setOnClickListener { openRemoteForTv() }
+            setOnClickListener { openRemoteNow() }
             track.onSeek = { f -> seekTo(f) }
         }
         volume = Track(this, knob = false, lcd = false)
@@ -326,7 +328,7 @@ class BrowserActivity : AppCompatActivity() {
         bottomStatus = text("", 12f, false, 0xFF33373C.toInt()).apply {
             gravity = Gravity.CENTER; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        remoteBtn = squareButton("Remote…") { openRemoteForTv() }
+        remoteBtn = squareButton("Remote…") { openRemoteNow() }
         stopBtn = squareButton("Stop") { stopTv() }
         val bottom = row {
             background = dk.pennico.tabcast.look.Look.metalUp(context)
@@ -525,14 +527,18 @@ class BrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun openRemoteForTv() {
-        when (onTv()) {
-            OnTv.CAST -> openRemote()
-            OnTv.MIRROR -> startActivity(Intent(this, MirrorActivity::class.java))
-            OnTv.LINK -> TvFlow.remote(this)
-            OnTv.NONE -> Unit
-        }
+    /**
+     * The one "Remote" (menu, bottom bar, the display, the start page's pill): the remote for a cast, or the Tab Cast TV
+     * remote for a page, film or mirroring on Tab Cast TV (and when nothing plays but a Tab Cast TV is paired).
+     */
+    private fun openRemoteNow() {
+        val tv = Remotes.tvRemote(CastManager.state.value.active, MirrorService.state.value.running, TvLink.session,
+            TabCastApp.prefs.tvToken != null)
+        if (tv) TvFlow.remote(this) else openRemote()
     }
+
+    /** The page shown now, when it is a web page (not the start page, not a lost renderer). */
+    private fun webPage(): String? = if (webDead) null else web.url?.takeIf { Urls.isHttp(it) }
 
     /** The Cast button: blue once the page has played something (or yt-dlp is looking). */
     private fun refreshFab() {
@@ -628,7 +634,7 @@ class BrowserActivity : AppCompatActivity() {
             "clear-recent" -> dialog("Clear the list of recent casts?")
                 .setPositiveButton("Clear") { _, _ -> p.recent = emptyList(); home() }.setNegativeButton("Cancel", null).show()
             "tvs" -> startActivity(Intent(this, DevicesActivity::class.java))
-            "remote" -> if (dk.pennico.tabcast.tvlink.TvLink.session && !CastManager.state.value.active) TvFlow.remote(this) else openRemote()
+            "remote" -> openRemoteNow()
             "files" -> startActivity(Intent(this, FilesActivity::class.java))
             "mirror" -> startActivity(Intent(this, MirrorActivity::class.java))
             else -> return false
@@ -679,6 +685,7 @@ class BrowserActivity : AppCompatActivity() {
     private fun menu(anchor: View) {
         val p = PopupMenu(this, anchor)
         val m = p.menu
+        val page = webPage()
         m.add(0, 1, 0, "Start page")
         m.add(0, 2, 0, "Add this page to the start page")
         m.add(0, 3, 0, "Find the video with yt-dlp")
@@ -686,31 +693,35 @@ class BrowserActivity : AppCompatActivity() {
         m.add(0, 12, 0, "Ad blocking on this site…")
         m.add(0, 9, 0, "Open this page on the TV")
         m.add(0, 10, 0, "Open on the TV with my login")
-        m.add(0, 11, 0, "TV browser remote")
         m.add(0, 5, 0, "TVs")
         m.add(0, 6, 0, "Remote")
         m.add(0, 7, 0, "Share page link")
         m.add(0, 8, 0, "Settings")
         m.add(0, 13, 0, "Check for updates")
+        // Items about the page shown are greyed out on the start page (they did nothing there).
+        for (id in PAGE_ITEMS) m.findItem(id).isEnabled = page != null
         p.setOnMenuItemClickListener {
             when (it.itemId) {
                 1 -> home()
-                2 -> web.url?.takeIf { u -> Urls.isHttp(u) }?.let { u -> addSite(u) }
-                3 -> { openSheet() }
+                2 -> page?.let { u -> addSite(u) }
+                3 -> page?.let { u ->
+                    // Starts yt-dlp on the page at once; the Cast list shows it working (no second tap there).
+                    catcher.runYt(catcher.session.pageUrl.takeIf { s -> Urls.isHttp(s) } ?: u)
+                    openSheet()
+                }
                 4 -> {
                     TabCastApp.prefs.desktopMode = !TabCastApp.prefs.desktopMode
                     catcher.applyUa(TabCastApp.prefs.desktopMode); web.reload()
                 }
                 5 -> startActivity(Intent(this, DevicesActivity::class.java))
-                6 -> openRemote()
-                7 -> web.url?.takeIf { u -> Urls.isHttp(u) }?.let { u ->
+                6 -> openRemoteNow()
+                7 -> page?.let { u ->
                     startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, u), "Share"))
                 }
                 8 -> startActivity(Intent(this, SettingsActivity::class.java))
-                9, 10 -> web.url?.takeIf { u -> Urls.isHttp(u) }?.let { u -> TvFlow.open(this, u, withLogin = it.itemId == 10) }
+                9, 10 -> page?.let { u -> TvFlow.open(this, u, withLogin = it.itemId == 10) }
                     ?: Toast.makeText(this, "Open a page first", Toast.LENGTH_SHORT).show()
-                11 -> TvFlow.remote(this)
-                12 -> web.url?.takeIf { u -> Urls.isHttp(u) }?.let { u -> adsForSite(u) }
+                12 -> page?.let { u -> adsForSite(u) }
                 13 -> startActivity(Intent(this, SettingsActivity::class.java)
                     .putExtra(SettingsActivity.EXTRA_UPDATES, true).putExtra(SettingsActivity.EXTRA_CHECK, true))
             }
@@ -848,5 +859,19 @@ class BrowserActivity : AppCompatActivity() {
         }
 
         override fun onHideCustomView() = exitFullscreen()
+    }
+}
+
+/** Which remote the one "Remote" opens. */
+internal object Remotes {
+    /**
+     * True = the Tab Cast TV remote, false = the remote for a cast (FCast/Chromecast). A cast wins; a page, film or
+     * mirroring on Tab Cast TV comes next; with nothing on, the TV remote when a Tab Cast TV is paired (it shows what the
+     * TV has open, also from another device, and can check the TV for updates).
+     */
+    fun tvRemote(casting: Boolean, mirroring: Boolean, tvSession: Boolean, tvPaired: Boolean): Boolean = when {
+        casting -> false
+        mirroring || tvSession -> true
+        else -> tvPaired
     }
 }

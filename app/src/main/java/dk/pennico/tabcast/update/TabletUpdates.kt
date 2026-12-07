@@ -40,6 +40,15 @@ object TabletUpdates {
      * TabCastApp.onCreate, before a test could switch it off.
      */
     @androidx.annotation.VisibleForTesting var autoCheck = android.os.Build.FINGERPRINT != "robolectric"
+    /** Reads the newest release of [pkg] from the signed update list (tests put a fake here: no network from the tests). */
+    @androidx.annotation.VisibleForTesting var latest: (SelfUpdate, String) -> Release? = { self, pkg ->
+        val jar = File(self.dir, "index-v1.jar")
+        self.download("${RepoIndex.REPO}/index-v1.jar", jar, 4L shl 20)
+        RepoIndex.latest(RepoIndex.verifiedJson(jar), pkg).also { jar.delete() }
+    }
+
+    /** Forgets what a test's check left behind (the state is app-wide). */
+    @androidx.annotation.VisibleForTesting fun resetForTests() { _state.value = State(); lastCheck = 0 }
 
     private fun set(line: String, avail: Release? = _state.value.available) {
         _state.value = State(avail, line, busy)
@@ -62,10 +71,7 @@ object TabletUpdates {
         val self = SelfUpdate(ctx)
         Thread({
             try {
-                val jar = File(self.dir, "index-v1.jar")
-                self.download("${RepoIndex.REPO}/index-v1.jar", jar, 4L shl 20)
-                val r = RepoIndex.latest(RepoIndex.verifiedJson(jar), ctx.packageName)
-                jar.delete()
+                val r = latest(self, ctx.packageName)
                 val newer = r?.takeIf { it.code > BuildConfig.VERSION_CODE }
                 sp.edit().putLong("checked", now).apply()
                 AppLog.i("update: the update site has ${r?.name ?: "nothing"} (${r?.code}); this is ${BuildConfig.VERSION_NAME}")
