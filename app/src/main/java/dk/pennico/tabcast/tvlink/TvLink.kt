@@ -17,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -98,7 +99,11 @@ object TvLink {
         // Someone wants the link now (a remote, a film, mirroring on its way): an earlier idle close mustn't cut it.
         idleCloser?.cancel(); idleCloser = null
         val cur = peer
-        if (cur != null && !cur.closed && _state.value.host == host) return@withContext if (paired) null else NEEDS_PAIRING
+        if (cur != null && !cur.closed && _state.value.host == host) {
+            // Closed again if nothing goes on to use it (a TV too old for what was asked, a question cancelled).
+            closeWhenIdle(connectGraceMs)
+            return@withContext if (paired) null else NEEDS_PAIRING
+        }
         // Only the newest connect may set the state: an older one that fails (or succeeds) later must not mark a link
         // that works now as down (the remote would say "Not connected", a cast would be ended as unreachable).
         val gen = connectGen.incrementAndGet()
@@ -110,7 +115,7 @@ object TvLink {
             if (gen != connectGen.get()) {
                 AppLog.i("TV link: a newer connection was asked for meanwhile; closing this one to $host")
                 p.close()
-                return@withContext "a newer connection was asked for"
+                return@withContext newestResult(host)
             }
             paired = p.hello["paired"] != "false" // a 0.2 TV doesn't say: it needs no pairing
             p.onMessage = { m -> onMessage(m) }
@@ -135,11 +140,22 @@ object TvLink {
             closeWhenIdle(connectGraceMs)
             if (paired) { sendSites(); flushPending(); null } else { AppLog.i("TV link: Tab Cast TV wants this tablet paired (PIN on the TV)"); NEEDS_PAIRING }
         } catch (e: Exception) {
-            if (gen == connectGen.get())
-                _state.update { it.copy(connected = false, connecting = false, refused = isRefused(e), error = e.message ?: e.javaClass.simpleName) }
             AppLog.i("TV link: no Tab Cast TV at $host:$port (${e.message})")
+            if (gen != connectGen.get()) return@withContext newestResult(host, e.message ?: e.javaClass.simpleName)
+            _state.update { it.copy(connected = false, connecting = false, refused = isRefused(e), error = e.message ?: e.javaClass.simpleName) }
             e.message ?: e.javaClass.simpleName
         }
+    }
+
+    /**
+     * A newer connect replaced this one (the reconnect loop's, another screen's): its caller gets the newest one's
+     * answer, as both wanted a link to [host]. Else a working link would be reported as "isn't answering" and a film or
+     * mirroring would stop there.
+     */
+    private suspend fun newestResult(host: String, own: String = "a newer connection was asked for"): String? {
+        val st = withTimeoutOrNull(NEWEST_WAIT_MS) { _state.first { !it.connecting } } ?: _state.value
+        return if (connected && st.connected && st.host == host) (if (paired) null else NEEDS_PAIRING)
+            else st.error ?: own
     }
 
     /** The tablet's start-page sites, sent to the TV on every (paired) connection for the web remote (0.3.2). */
@@ -388,6 +404,8 @@ object TvLink {
         if (downMs < SLOW_AFTER_MS) (prev * 2).coerceAtMost(FAST_MAX_MS) else (prev * 2).coerceIn(SLOW_MIN_MS, SLOW_MAX_MS)
 
     private const val FAST_MAX_MS = 15_000L
+    /** How long a replaced connect waits for the newer one's answer (a connect and its handshake take a few seconds). */
+    private const val NEWEST_WAIT_MS = 10_000L
     const val SLOW_AFTER_MS = 10 * 60_000L
     private const val SLOW_MIN_MS = 60_000L
     private const val SLOW_MAX_MS = 5 * 60_000L

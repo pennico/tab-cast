@@ -30,6 +30,7 @@ class TvLinkIdleTest {
     private var dropper: ServerSocket? = null
     @Volatile private var tablet: Peer? = null
     private var silent: ServerSocket? = null
+    private val slow = ArrayList<ServerSocket>()
 
     private fun startTv(port: Int = 0): LinkServer =
         LinkServer(port, "fake-tv", helloAck = { mapOf("name" to "Test TV", "acks" to 1) }) { p -> tablet = p }
@@ -66,6 +67,7 @@ class TvLinkIdleTest {
         TvLink.idleCloseMs = 60_000L
         TvLink.connectGraceMs = 5 * 60_000L
         silent?.close()
+        slow.forEach { it.close() }; slow.clear()
         TvLink.clock = android.os.SystemClock::elapsedRealtime
         tv?.stop()
         dropper?.close()
@@ -161,11 +163,66 @@ class TvLinkIdleTest {
         Thread.sleep(300)
         startTv(); connect()
         t.join(10_000)
-        assertTrue("the old connect failed: $old", old != null)
+        assertFalse(t.isAlive)
+        assertNull("the old connect answers with the newer link to the same TV: $old", old)
         val st = TvLink.state.value
         assertTrue("still connected ($st)", st.connected && TvLink.connected)
         assertNull(st.error)
         assertEquals("Test TV", st.tvName)
+    }
+
+    /**
+     * In place of the TV: a port that takes a connection, waits [delayMs], then passes it on to the fake TV (a slow
+     * Wi-Fi, a TV that answers late).
+     */
+    private fun slowWayToTheTv(delayMs: Long): ServerSocket {
+        val s = ServerSocket().apply { bind(InetSocketAddress("127.0.0.1", 0)) }
+        slow += s
+        Thread {
+            while (!s.isClosed) {
+                val c = try { s.accept() } catch (e: Exception) { break }
+                Thread {
+                    Thread.sleep(delayMs)
+                    val up = java.net.Socket("127.0.0.1", tv!!.localPort)
+                    fun pump(i: java.io.InputStream, o: java.io.OutputStream, other: java.net.Socket) = Thread {
+                        try { i.copyTo(o) } catch (_: Exception) {} finally { try { other.close() } catch (_: Exception) {} }
+                    }.apply { isDaemon = true; start() }
+                    pump(c.getInputStream(), up.getOutputStream(), up); pump(up.getInputStream(), c.getOutputStream(), c)
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true }.start()
+        return s
+    }
+
+    /**
+     * A connect that a newer one (the reconnect loop's, another screen's) replaced while it was on its way succeeds
+     * too: its caller gets the newer one's working link, not "isn't answering", and that link stays up.
+     */
+    @Test fun aReplacedConnectAnswersWithTheNewerLink() {
+        startTv()
+        TvLink.port = slowWayToTheTv(600).localPort
+        var old: String? = "not answered"
+        val t = Thread { old = runBlocking { TvLink.connect("127.0.0.1", "Test TV") } }.apply { start() }
+        Thread.sleep(300)
+        TvLink.port = slowWayToTheTv(1200).localPort
+        // The newer connect, still on its way when the first one is through.
+        assertNull(runBlocking { TvLink.connect("127.0.0.1", "Test TV") })
+        t.join(10_000)
+        assertFalse(t.isAlive)
+        assertNull("the replaced connect answers with the working link: $old", old)
+        assertTrue("still connected (${TvLink.state.value})", TvLink.connected && TvLink.state.value.connected)
+        assertNull(TvLink.state.value.error)
+    }
+
+    /** A link already open (its last user just left) asked for again, then not used: it still closes by itself. */
+    @Test fun anOpenLinkAskedForAgainButNotUsedCloses() {
+        TvLink.connectGraceMs = 300
+        startTv(); connect()
+        TvLink.use("remote")
+        TvLink.idleCloseMs = 60_000L
+        TvLink.release("remote") // closes in a minute ...
+        connect() // ... but Cast a file asked for it again (a TV too old for files, a question cancelled)
+        assertTrue("closed after the grace, not left open", waitFor(3000) { !TvLink.connected })
     }
 
     @Test fun backOffStretchesToMinutes() {

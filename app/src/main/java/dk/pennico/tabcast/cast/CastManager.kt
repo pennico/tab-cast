@@ -109,6 +109,8 @@ object CastManager {
     private val stopGen = java.util.concurrent.atomic.AtomicInteger()
     /** Tests: in place of the connection to the TV (the FCast library is native code). */
     @androidx.annotation.VisibleForTesting internal var connectForTest: (suspend (Device) -> String)? = null
+    /** Tests: in place of the search of the network for a TV that moved. */
+    @androidx.annotation.VisibleForTesting internal var scanForTest: (suspend () -> List<Device>)? = null
     /** Stop and disconnect run here, never on the cast thread, which may be stuck in a slow TV call. */
     private val stopExec = Executors.newCachedThreadPool { r -> Thread(r, "tv-stop").apply { isDaemon = true } }
 
@@ -178,7 +180,8 @@ object CastManager {
             val ip = try { connectTo(d) } catch (e: IOException) {
                 if (gen != castGen.get()) throw StoppedMeanwhile() // no scan, no question for a cast that is over
                 AppLog.i("connect failed (${e.message}); scanning for the TV on port ${d.port}")
-                val found = Net.scan(app, listOf(d.protocol))
+                val found = scanForTest?.invoke() ?: Net.scan(app, listOf(d.protocol))
+                if (gen != castGen.get()) throw StoppedMeanwhile() // Stop during the search: no question for it
                 target = when (val c = MovedTv.choose(d, found)) {
                     null -> throw e
                     is MovedTv.Choice.Adopt -> {

@@ -30,6 +30,7 @@ class CastSetupTest {
 
     @After fun restore() {
         CastManager.connectForTest = null
+        CastManager.scanForTest = null
         CastManager.stop()
     }
 
@@ -62,6 +63,23 @@ class CastSetupTest {
         assertNull("no error shown for a cast the user stopped", CastManager.state.value.error)
         assertFalse(CastManager.state.value.active)
         assertFalse(asked)
+    }
+
+    /** Stop pressed while the network was searched for the TV: no "Use it?" question for the cast that is over. */
+    @Test fun stopDuringTheSearchAsksNothing() {
+        var asked = false
+        CastManager.connectForTest = { throw IOException("Can't reach FCast at ${it.host}") }
+        CastManager.scanForTest = { CastManager.stop(); listOf(Device("Bedroom", Protocol.FCAST, "192.0.2.77")) }
+        // The question would be asked on the main thread: it runs here while the cast is set up in another one.
+        var r: String? = "not done"
+        val t = Thread { r = runBlocking { CastManager.cast(tv, film) { _, _ -> asked = true; true } } }.apply { start() }
+        val end = System.currentTimeMillis() + 10_000
+        while (t.isAlive && System.currentTimeMillis() < end) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(20) }
+        assertFalse("the set-up ended", t.isAlive)
+        assertEquals(CastManager.STOPPED, r)
+        assertFalse("not asked about another TV", asked)
+        assertNull(CastManager.state.value.error)
+        assertFalse(CastManager.state.value.active)
     }
 
     /** "Use it" on another TV that is already saved: that entry stays, the missing one goes, nothing is listed twice. */
