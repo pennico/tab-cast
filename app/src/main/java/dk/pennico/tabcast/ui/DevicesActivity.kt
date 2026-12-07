@@ -120,12 +120,14 @@ class DevicesActivity : AppCompatActivity() {
             list.forEach { foundSet.putIfAbsent(it.key, it) }
             busy.visibility = View.GONE
             status.text = if (list.isEmpty()) "No TV answered. Is the TV on, and is FCast Receiver open on it? Both must be on the same Wi-Fi." else "Found ${list.size}:"
-            // First run: one TV with FCast → save it right away.
-            if (TabCastApp.devices.all().isEmpty() && list.isNotEmpty()) {
-                list.filter { it.protocol == Protocol.FCAST }.ifEmpty { list }.forEach { save(it) }
-                list.forEach { if (TabCastApp.devices.all().none { s -> s.key == it.key }) foundSet.putIfAbsent(it.key, it) }
+            // First run and only one TV answered: save it right away (its FCast entry when it has one). Several (a
+            // neighbour's receiver on a shared Wi-Fi): the user picks theirs with Add, nothing is saved unasked.
+            val first = TabCastApp.devices.all().isEmpty()
+            val one = if (first) autoSave(list) else null
+            if (one != null) {
+                one.forEach { save(it) }
                 Toast.makeText(this@DevicesActivity, "TV saved. Tap Test to check it.", Toast.LENGTH_LONG).show()
-            }
+            } else if (first && list.isNotEmpty()) status.text = "Found ${list.size}: tap Add next to your TV."
             refresh()
         }
     }
@@ -190,4 +192,10 @@ class DevicesActivity : AppCompatActivity() {
             CastFlow.cast(this@DevicesActivity, d, m, openRemote = true, remember = false)
         }
     }
+}
+
+/** What a first scan saves without asking: the one TV that answered (its FCast entry if it has one), else nothing. */
+internal fun autoSave(found: List<Device>): List<Device>? {
+    if (found.map { it.host }.distinct().size != 1) return null
+    return found.filter { it.protocol == Protocol.FCAST }.ifEmpty { found }
 }

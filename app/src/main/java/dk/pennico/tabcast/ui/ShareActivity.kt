@@ -68,7 +68,12 @@ class ShareActivity : AppCompatActivity() {
         ticker?.cancel(); ticker = null
     }
 
-    private fun handle(i: Intent) {
+    /**
+     * [confirmed]: the user said yes to a video link another app opened with Tab Cast (ACTION_VIEW: a page in another
+     * browser can do that after one tap anywhere, and any app without one), so nothing replaces what plays on the TV
+     * unasked. A share (SEND) is the user's own choice and goes at once.
+     */
+    private fun handle(i: Intent, confirmed: Boolean = false) {
         stopWork()
         val gen = ++generation
         val u = i.getStringExtra(Intent.EXTRA_TEXT)?.let { Urls.firstUrlIn(it) }
@@ -77,6 +82,16 @@ class ShareActivity : AppCompatActivity() {
         url = u
         if (u == null) { msg.text = "No web link in what was shared."; return }
         AppLog.i("share: $u (${i.component?.className})")
+        if (i.action == Intent.ACTION_VIEW && !confirmed) {
+            val file = Urls.path(u).substringAfterLast('/').ifBlank { u.take(80) }
+            msg.text = "Another app opened a video link with Tab Cast."
+            dialog("Cast this video to the TV?").setMessage("$file\nfrom ${Urls.host(u)}")
+                .setPositiveButton("Cast") { _, _ -> if (gen == generation) handle(i, confirmed = true) }
+                .setNegativeButton("Cancel") { _, _ -> if (gen == generation) { AppLog.i("share: video link not cast (the user said no)"); finish() } }
+                .setCancelable(false)
+                .show()
+            return
+        }
         if (i.component?.className?.endsWith(".OpenInBrowser") == true) { openBrowser(null); return }
         if (i.component?.className?.endsWith(".OpenOnTv") == true) {
             msg.text = "Opening on the TV (Tab Cast TV)…"

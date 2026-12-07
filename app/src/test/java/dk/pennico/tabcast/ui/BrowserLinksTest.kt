@@ -41,10 +41,10 @@ class BrowserLinksTest {
     private fun webOf(a: BrowserActivity): WebView =
         BrowserActivity::class.java.getDeclaredField("web").apply { isAccessible = true }.get(a) as WebView
 
-    private fun req(url: String, main: Boolean, gesture: Boolean) = object : WebResourceRequest {
+    private fun req(url: String, main: Boolean, gesture: Boolean, redirect: Boolean = false) = object : WebResourceRequest {
         override fun getUrl(): Uri = Uri.parse(url)
         override fun isForMainFrame() = main
-        override fun isRedirect() = false
+        override fun isRedirect() = redirect
         override fun hasGesture() = gesture
         override fun getMethod() = "GET"
         override fun getRequestHeaders(): Map<String, String> = emptyMap()
@@ -83,7 +83,9 @@ class BrowserLinksTest {
             assertTrue(client.shouldOverrideUrlLoading(web, req(chain, main, gesture)))
             assertNull("nothing started (main=$main tap=$gesture)", shadowOf(a).nextStartedActivity)
         }
-        assertEquals("https://victim.example/account", shadowOf(web).lastLoadedUrl)
+        // The main page may follow the link's web address like any navigation: the page's extra (the script) is gone.
+        val loaded = shadowOf(web).lastLoadedUrl
+        assertTrue(loaded, loaded == "https://victim.example/account" || loaded == "https://victim.example/")
     }
 
     @Test fun aVideoLinkIntoTabCastIsNotCastWithoutAsking() {
@@ -161,5 +163,98 @@ class BrowserLinksTest {
         assertTrue(d.isShowing)
         val msg = d.findViewById<android.widget.TextView>(android.R.id.message).text.toString()
         assertTrue(msg, msg.startsWith("This file can't be cast from here."))
+    }
+
+    private fun showing() = ShadowDialog.getShownDialogs().count { it.isShowing }
+
+    /** One tap lets a page navigate again and again for a few seconds: one question at a time, none after Cancel. */
+    @Test fun aPageCantStackQuestions() {
+        val a = open("https://shop.example/").get()
+        val web = webOf(a)
+        val client = shadowOf(web).webViewClient
+        repeat(5) { assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = true))) }
+        assertEquals(1, showing())
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(0, showing())
+        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = true)))
+        assertEquals("no more questions from this page after Cancel", 0, showing())
+        assertNull(shadowOf(a).nextStartedActivity)
+        // The next page may ask again.
+        client.onPageStarted(web, "https://shop.example/other", null)
+        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = true)))
+        assertEquals(1, showing())
+    }
+
+    /** The browser's own kinds of address (a download made in the page, an empty page) are no other app. */
+    @Test fun browserInternalAddressesAreNotOfferedAsAnotherApp() {
+        val a = open("https://shop.example/").get()
+        val web = webOf(a)
+        val client = shadowOf(web).webViewClient
+        for (u in listOf("about:blank", "blob:https://shop.example/0b7e-11", "data:text/plain,hi", "file:///sdcard/x.mp4",
+                "content://media/external/video/media/1", "intent://x/#Intent;scheme=file;end")) {
+            assertTrue(client.shouldOverrideUrlLoading(web, req(u, main = true, gesture = true)))
+            assertEquals(u, 0, showing())
+            assertNull(u, shadowOf(a).nextStartedActivity)
+        }
+    }
+
+    /** An "open in a browser" intent link to a web address, tapped: it opens here (it did nothing). */
+    @Test fun anIntentLinkToAWebAddressOpensInThePage() {
+        val a = open("https://news.example/").get()
+        val web = webOf(a)
+        val client = shadowOf(web).webViewClient
+        assertTrue(client.shouldOverrideUrlLoading(web, req("intent://example.com/path#Intent;scheme=https;end", main = true, gesture = true)))
+        assertEquals("https://example.com/path", shadowOf(web).lastLoadedUrl)
+        assertNull(shadowOf(a).nextStartedActivity)
+        assertEquals(0, showing())
+    }
+
+    /** A tracker's redirect to an app right after the user's tap is asked about; without a tap it is refused, and said so. */
+    @Test fun aRedirectRightAfterATapCountsAsTapped() {
+        val c = open("https://shop.example/")
+        val a = c.get()
+        val web = webOf(a)
+        val client = shadowOf(web).webViewClient
+        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = false, redirect = true)))
+        assertEquals("no tap: refused", 0, showing())
+        assertEquals("The page tried to open another app; nothing was opened", org.robolectric.shadows.ShadowToast.getTextOfLatestToast())
+        a.dispatchTouchEvent(android.view.MotionEvent.obtain(0, 0, android.view.MotionEvent.ACTION_DOWN, 10f, 10f, 0))
+        assertTrue(client.shouldOverrideUrlLoading(web, req("market://details?id=x", main = true, gesture = false, redirect = true)))
+        assertEquals("asked after the tap", 1, showing())
+    }
+
+    /**
+     * A video link another app (or a page in another browser, after one tap anywhere) opens with Tab Cast: nothing is
+     * cast until the user says yes.
+     */
+    @Test fun aVideoLinkFromAnotherAppIsCastOnlyAfterAYes() {
+        dk.pennico.tabcast.cast.CastManager.connectForTest = { throw java.io.IOException("no TV in the test") }
+        try {
+            val view = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("https://video.example/clip.mp4"), "video/mp4")
+                .setClass(ctx, ShareActivity::class.java)
+            val a = Robolectric.buildActivity(ShareActivity::class.java, view).setup().get()
+            val d = ShadowDialog.getLatestDialog() as AlertDialog
+            assertTrue(d.isShowing)
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertTrue("nothing cast yet", dk.pennico.tabcast.cast.CastManager.state.value.media?.url != "https://video.example/clip.mp4")
+            d.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            val end = System.currentTimeMillis() + 5000
+            while (dk.pennico.tabcast.cast.CastManager.state.value.media?.url != "https://video.example/clip.mp4" && System.currentTimeMillis() < end) {
+                shadowOf(android.os.Looper.getMainLooper()).idle(); Thread.sleep(20)
+            }
+            assertEquals("cast after the yes", "https://video.example/clip.mp4", dk.pennico.tabcast.cast.CastManager.state.value.media?.url)
+            // No to the next one: the dialog closes, nothing more.
+            val c2 = Robolectric.buildActivity(ShareActivity::class.java, view).setup()
+            val q = ShadowDialog.getShownDialogs().filterIsInstance<AlertDialog>().last {
+                it.isShowing && it.findViewById<android.widget.TextView>(android.R.id.message)?.text?.contains("clip.mp4") == true }
+            q.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertTrue(c2.get().isFinishing)
+            assertTrue(a.url != null)
+        } finally {
+            dk.pennico.tabcast.cast.CastManager.connectForTest = null
+            dk.pennico.tabcast.cast.CastManager.stop()
+        }
     }
 }

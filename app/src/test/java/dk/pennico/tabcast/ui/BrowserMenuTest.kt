@@ -71,6 +71,19 @@ class BrowserMenuTest {
         assertEquals(RemoteActivity::class.java.name, shadowOf(a).nextStartedActivity?.component?.className)
     }
 
+    /** A Tab Cast TV was paired once, but the default TV now is a Chromecast: nothing on, Remote is the cast remote. */
+    @Test fun aPairingTokenDoesntSendAChromecastToTheTvRemote() {
+        val cc = Device("Chromecast", Protocol.CHROMECAST, "192.0.2.50")
+        TabCastApp.devices.add(cc)
+        TabCastApp.prefs.defaultDevice = cc.key
+        TabCastApp.prefs.tvToken = "token"
+        try {
+            val a = Robolectric.buildActivity(BrowserActivity::class.java).setup().get()
+            click(menuOf(a), "Remote")
+            assertEquals(RemoteActivity::class.java.name, shadowOf(a).nextStartedActivity?.component?.className)
+        } finally { TabCastApp.prefs.tvToken = null }
+    }
+
     @Test fun theRemoteFitsWhatPlays() {
         // A cast wins, then a page, film or mirroring on Tab Cast TV; with nothing on, the TV remote once a TV is paired.
         assertFalse(Remotes.tvRemote(casting = true, mirroring = false, tvSession = true, tvPaired = true))

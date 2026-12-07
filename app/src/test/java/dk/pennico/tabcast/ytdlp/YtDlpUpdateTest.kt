@@ -118,6 +118,23 @@ class YtDlpUpdateTest {
         assertEquals("only the release list was read", listOf("/yt-dlp/api/latest"), asked.toList())
     }
 
+    /**
+     * A yt-dlp run going on reads the file by its name while it imports: the checked file is swapped in only once no
+     * run is going, and when that takes too long nothing is changed.
+     */
+    @Test fun theFileIsSwappedOnlyWhileNoRunIsGoing() {
+        release()
+        var installedWhenSwapped: ByteArray? = null
+        val r = YtDlpUpdate("${base}api/latest", dir, trusted = base, whenIdle = { swap ->
+            assertArrayEquals("nothing swapped before", oldBin, installed.readBytes())
+            swap(); installedWhenSwapped = installed.readBytes(); true
+        }).run("2026.11.01")
+        assertTrue("installed, not $r", r is YtDlpUpdate.Outcome.Installed)
+        assertArrayEquals(newBin, installedWhenSwapped)
+        assertKeptOld(YtDlpUpdate("${base}api/latest", dir.also { installed.writeBytes(oldBin) }, trusted = base,
+            whenIdle = { false }).run("2026.11.01"))
+    }
+
     @Test fun sameVersionDownloadsNothing() {
         release()
         assertTrue(update(installedTag = "2026.12.01") is YtDlpUpdate.Outcome.UpToDate)

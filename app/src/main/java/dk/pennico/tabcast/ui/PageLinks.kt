@@ -19,8 +19,8 @@ import dk.pennico.tabcast.core.Urls
  */
 internal object PageLinks {
     sealed interface Decision
-    /** Open nothing; [why] goes to the log. */
-    data class Refuse(val why: String) : Decision
+    /** Open nothing; [why] goes to the log. [quiet]: not an app link at all (nothing to tell the user). */
+    data class Refuse(val why: String, val quiet: Boolean = false) : Decision
     /** Open this web address in the browser instead (an intent: link's own fallback address). */
     data class LoadHere(val url: String) : Decision
     /** Ask the user first, then start [intent]: another app's screen, without the extras the page put in. */
@@ -30,9 +30,16 @@ internal object PageLinks {
     private const val GRANTS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
         Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
 
+    /**
+     * The browser's own kinds of address (a download made in the page, an empty page, a file): no other app's link, so
+     * never "Open in another app?".
+     */
+    private val WEB_INTERNAL = setOf("about", "blob", "data", "file", "content", "filesystem", "javascript", "chrome")
+
     /** [url] is not http(s); [mainFrame] and [gesture] come from the WebView's request. */
     fun decide(ctx: Context, url: String, mainFrame: Boolean, gesture: Boolean): Decision {
         if (!mainFrame) return Refuse("a link to another app from a frame inside the page")
+        if (url.substringBefore(':').lowercase() in WEB_INTERNAL) return Refuse("a browser-internal address, not another app", quiet = true)
         val i = if (url.startsWith("intent:", ignoreCase = true)) {
             val parsed = try { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) } catch (e: Exception) {
                 return Refuse("an intent link that can't be read (${e.message})")
@@ -41,6 +48,11 @@ internal object PageLinks {
             val fb = parsed.getStringExtra("browser_fallback_url")
             if (fb != null && Urls.isHttp(fb)) return LoadHere(fb)
             parsed.replaceExtras(null as Bundle?)
+            // An "open in a browser" link to a web address: an ordinary navigation (into Tab Cast's own screens it
+            // would be refused, so the tap did nothing).
+            val data = parsed.dataString
+            if (data != null && Urls.isHttp(data) && (parsed.`package` == null || parsed.`package` == ctx.packageName)) return LoadHere(data)
+            parsed.data?.scheme?.lowercase()?.let { if (it in WEB_INTERNAL) return Refuse("an intent link to a browser-internal address", quiet = true) }
             parsed
         } else Intent(Intent.ACTION_VIEW, Uri.parse(url))
         if (!gesture) return Refuse("a link to another app without a tap")

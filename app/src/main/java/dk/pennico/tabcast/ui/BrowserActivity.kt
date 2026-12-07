@@ -42,6 +42,7 @@ import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.cast.CastManager
 import dk.pennico.tabcast.cast.Conn
 import dk.pennico.tabcast.cast.Play
+import dk.pennico.tabcast.cast.Protocol
 import dk.pennico.tabcast.link.Wire
 import dk.pennico.tabcast.mirror.MirrorService
 import dk.pennico.tabcast.tvlink.TvLink
@@ -391,7 +392,7 @@ class BrowserActivity : AppCompatActivity() {
             sideChosen { startActivity(Intent(this, DevicesActivity::class.java)) }
         })
         l.addView(sideHeader("More"))
-        l.addView(sideItem("Tab Cast TV remote") { sideChosen { TvFlow.remote(this) } })
+        l.addView(sideItem("Remote") { sideChosen { openRemoteNow() } })
         l.addView(sideItem("Ad blocking") {
             sideChosen { web.url?.takeIf { Urls.isHttp(it) }?.let { adsForSite(it) } ?: startActivity(Intent(this, SettingsActivity::class.java)) }
         })
@@ -532,8 +533,9 @@ class BrowserActivity : AppCompatActivity() {
      * remote for a page, film or mirroring on Tab Cast TV (and when nothing plays but a Tab Cast TV is paired).
      */
     private fun openRemoteNow() {
-        val tv = Remotes.tvRemote(CastManager.state.value.active, MirrorService.state.value.running, TvLink.session,
-            TabCastApp.prefs.tvToken != null)
+        // Paired with a Tab Cast TV, and the default TV can be one (a Chromecast can't: it gets the cast remote).
+        val tvPaired = TabCastApp.prefs.tvToken != null && CastFlow.defaultDevice()?.protocol == Protocol.FCAST
+        val tv = Remotes.tvRemote(CastManager.state.value.active, MirrorService.state.value.running, TvLink.session, tvPaired)
         if (tv) TvFlow.remote(this) else openRemote()
     }
 
@@ -746,17 +748,39 @@ class BrowserActivity : AppCompatActivity() {
         }.show()
     }
 
+    /** The "Open in …?" question on screen now: one at a time (a page could ask again and again after one tap). */
+    private var asking: android.app.Dialog? = null
+    /** The user said Cancel on this page: it asks no more until the next page. */
+    private var askingRefused = false
+    /** When the user last touched the screen: a redirect right after a tap counts as following the tap. */
+    private var lastTouchAt = 0L
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) lastTouchAt = android.os.SystemClock.uptimeMillis()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun touchedRecently() = lastTouchAt != 0L && android.os.SystemClock.uptimeMillis() - lastTouchAt < TAP_FOLLOW_MS
+
     /** A page's link to another app, after a tap: say which app first (the page can't leave Tab Cast unasked). */
     private fun askToOpen(i: Intent) {
+        if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            AppLog.i("page link not asked about: the browser is going away"); return
+        }
+        if (asking?.isShowing == true) { AppLog.i("page link not asked about: a question is already open"); return }
+        if (askingRefused) { AppLog.i("page link not asked about: the user said Cancel on this page"); return }
         val app = PageLinks.appName(this, i)
-        dialog("Open in $app?").setMessage("The page wants to open $app. Tab Cast stays open behind it.")
+        asking = dialog("Open in $app?").setMessage("The page wants to open $app. Tab Cast stays open behind it.")
             .setPositiveButton("Open") { _, _ ->
                 try { startActivity(i) } catch (e: Exception) { // none installed, or the app doesn't take links from others
                     AppLog.i("page link: $app not opened: ${e.javaClass.simpleName}")
                     Toast.makeText(this, "No app on this tablet opens this link.", Toast.LENGTH_SHORT).show()
                 }
-            }.setNegativeButton("Cancel", null).show()
+            }.setNegativeButton("Cancel") { _, _ -> askingRefused = true }.show()
     }
+
+    /** A main-page link to another app was refused: said once per page (the user may have tapped and seen nothing). */
+    private var refusalShown = false
 
     private fun exitFullscreen() {
         customView?.let { fullscreen.removeView(it) }
@@ -787,9 +811,21 @@ class BrowserActivity : AppCompatActivity() {
                 return false
             }
             // intent: and other apps' links: only after a tap in the page itself, never into Tab Cast, and asked first.
-            when (val d = PageLinks.decide(this@BrowserActivity, url, request.isForMainFrame, request.hasGesture())) {
-                is PageLinks.Refuse -> AppLog.i("page link not opened (${url.substringBefore(':').take(20)}:): ${d.why}")
-                is PageLinks.LoadHere -> go(d.url)
+            // A server redirect (a tracker, "continue in the app") after a tap has no gesture of its own: the tap counts.
+            val tapped = request.hasGesture() || (request.isRedirect && request.isForMainFrame && touchedRecently())
+            when (val d = PageLinks.decide(this@BrowserActivity, url, request.isForMainFrame, tapped)) {
+                is PageLinks.Refuse -> {
+                    AppLog.i("page link not opened (${url.substringBefore(':').take(20)}:): ${d.why}")
+                    if (request.isForMainFrame && !d.quiet && !refusalShown) {
+                        refusalShown = true
+                        Toast.makeText(this@BrowserActivity, "The page tried to open another app; nothing was opened", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                // An intent: link's web address: the same ad-page check as any other navigation of the page.
+                is PageLinks.LoadHere -> if (catcher.blocksNavigation(d.url)) {
+                    AppLog.i("blocked an ad page (filter lists, an intent link's address): ${d.url.take(160)}")
+                    Toast.makeText(this@BrowserActivity, "Blocked an ad page (${Urls.host(d.url)})", Toast.LENGTH_SHORT).show()
+                } else go(d.url)
                 is PageLinks.Ask -> askToOpen(d.intent)
             }
             return true
@@ -797,6 +833,7 @@ class BrowserActivity : AppCompatActivity() {
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             catcher.newPage(url)
+            askingRefused = false; refusalShown = false
             if (Urls.isHttp(url)) urlBar.setText(url)
             progress.visibility = View.VISIBLE
             pageProgress = 0
@@ -861,6 +898,9 @@ class BrowserActivity : AppCompatActivity() {
         override fun onHideCustomView() = exitFullscreen()
     }
 }
+
+/** A redirect this soon after a touch follows the user's tap (a page's own activation lasts about as long). */
+private const val TAP_FOLLOW_MS = 5_000L
 
 /** Which remote the one "Remote" opens. */
 internal object Remotes {

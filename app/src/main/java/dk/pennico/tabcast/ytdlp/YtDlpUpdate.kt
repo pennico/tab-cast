@@ -20,10 +20,13 @@ import java.security.MessageDigest
  * was itself replaced (that would need yt-dlp's signature on the list, SHA2-256SUMS.sig, checked against its key).
  *
  * [dir] is where youtubedl-android looks for the yt-dlp file (the folder its own updater wrote to). The new file is
- * written next to it and renamed over it only when it checks out, so a run going on keeps its old file.
+ * written next to it and renamed over it only when it checks out. A run going on does NOT keep its old file: Python
+ * reads the yt-dlp zip again by its name for every module it imports, so the swap would break it half-way. [whenIdle]
+ * does the swap only while no yt-dlp runs (false: it couldn't wait that long; nothing is changed then).
  * [trusted]: the start every release file's address must have (tests point it at a local server).
  */
-internal class YtDlpUpdate(private val apiUrl: String, private val dir: File, private val trusted: String = TRUSTED) {
+internal class YtDlpUpdate(private val apiUrl: String, private val dir: File, private val trusted: String = TRUSTED,
+                           private val whenIdle: (swap: () -> Unit) -> Boolean = { it(); true }) {
     sealed class Outcome {
         data class UpToDate(val tag: String) : Outcome()
         data class Installed(val tag: String, val name: String) : Outcome()
@@ -64,7 +67,10 @@ internal class YtDlpUpdate(private val apiUrl: String, private val dir: File, pr
             val got = part.outputStream().use { out -> download(binUrl, out, size) }
             if (part.length() != size) return Outcome.Refused("the download has ${part.length()} bytes, the release says $size")
             if (!got.equals(want, ignoreCase = true)) return Outcome.Refused("the download doesn't match the release's SHA-256")
-            if (!part.renameTo(File(dir, BIN))) throw IOException("can't put the new yt-dlp in place")
+            var renamed = false
+            if (!whenIdle { renamed = part.renameTo(File(dir, BIN)) })
+                return Outcome.Refused("yt-dlp was busy finding a video for a minute; try the update again")
+            if (!renamed) throw IOException("can't put the new yt-dlp in place")
             return Outcome.Installed(tag, name)
         } catch (e: TooBig) {
             return Outcome.Refused(e.message ?: "a download is too big")
