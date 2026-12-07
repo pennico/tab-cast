@@ -39,6 +39,7 @@ class TvHome(
     private val onPair: () -> Unit,
     private val onPaired: () -> Unit,
     onUpdate: () -> Unit,
+    private val onForgetLogins: () -> Unit = {},
 ) {
     enum class Section(val label: String) { SITES("Sites"), RECENT("Recent"), TESTS("Test videos") }
 
@@ -109,6 +110,8 @@ class TvHome(
             addView(head("Tab Cast TV"))
             addView(updateButton)
             addView(updateLine)
+            // 0.6.1: signs the TV's browser out of every site (also logins the tablet sent with a page).
+            addView(sideItem("Forget logins…", dim = true) { onForgetLogins() })
         }
         val sideScroll = ScrollView(a).apply { background = Look.sidebar(a); addView(side); isFocusable = false }
 
@@ -147,7 +150,7 @@ class TvHome(
         }
         root.addView(top, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(middle, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        root.addView(bottom, LinearLayout.LayoutParams(MATCH_PARENT, dp(36)))
+        root.addView(bottom, LinearLayout.LayoutParams(MATCH_PARENT, dp(BOTTOM_BAR_DP)))
         show(Section.SITES, focusList = false)
     }
 
@@ -291,6 +294,11 @@ class TvHome(
             days < 7 -> SimpleDateFormat("EEEE", Locale.ENGLISH).format(Date(t))
             else -> SimpleDateFormat("d MMM", Locale.ENGLISH).format(Date(t))
         }
+    }
+
+    companion object {
+        /** Height of the bottom bar (hints and status); TvActivity shows its notes there on the start screen. */
+        const val BOTTOM_BAR_DP = 36
     }
 
     private fun startOfDay(c: Calendar): Long = (c.clone() as Calendar).apply {

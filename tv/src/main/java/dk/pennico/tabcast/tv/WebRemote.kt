@@ -38,6 +38,10 @@ class WebRemote(private val ctx: Context, private val pairing: Pairing, private 
         /** Adds a site (the TV's open page when [url] is null). */
         fun addSite(title: String?, url: String?)
         fun removeSite(url: String)
+        /** 0.6.1: signs the TV's browser out of every site (cookies and site data). */
+        fun forgetLogins(from: String)
+        /** 0.6.1: whose screen the TV mirrors ("tablet" or "mac"), or null. */
+        fun mirrorSource(): String?
     }
 
     private val http = MiniHttp(PORT_SETTING, ::handle) { AppLog.i(it) }
@@ -96,6 +100,7 @@ class WebRemote(private val ctx: Context, private val pairing: Pairing, private 
             "/api/state" -> Resp.json(200, JSONObject()
                 .put("tv", control.tvName()).put("device", dev.name)
                 .put("status", JSONObject(control.state()))
+                .put("mirror", control.mirrorSource() ?: "")
                 .put("caught", JSONArray(control.caught())).toString())
             "/api/preview.jpg" -> control.preview()?.let { Resp(200, "image/jpeg", it) } ?: Resp.text(204, "")
             "/api/start" -> Resp.json(200, control.startJson())
@@ -118,6 +123,7 @@ class WebRemote(private val ctx: Context, private val pairing: Pairing, private 
             "/api/text" -> { control.text(b.optString("text"), b.optBoolean("enter")); ok() }
             "/api/sites/add" -> { control.addSite(b.optString("title").ifBlank { null }, b.optString("url").ifBlank { null }); ok() }
             "/api/sites/remove" -> { control.removeSite(b.optString("url")); ok() }
+            "/api/forget-logins" -> { control.forgetLogins("web remote: $from"); ok() }
             "/api/token" -> {
                 val t = pairing.issue(b.optString("name").ifEmpty { "Shortcut" }, "shortcut")
                 AppLog.i("web remote: ${dev.name} made a token \"${t.device.name}\"")

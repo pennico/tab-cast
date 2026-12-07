@@ -68,10 +68,16 @@ class TvActivity : Activity() {
         @VisibleForTesting var port = Wire.PORT
         /** Videos that play this long or less are previews/ads: not switched to full screen by themselves. */
         private const val MIN_AUTO_SECONDS = 45.0
-        /** 0.5.4: notes when a chosen track can't be used here (the film keeps its current track). */
-        const val CANT_SHOW_SUBS = "This subtitle track can't be shown on this TV · choose a subtitle file on the tablet instead"
-        const val CANT_PLAY_SOUND = "This sound track can't play on this TV"
         const val SUBS_FAILED = "Subtitles off: this track can't be shown on this TV"
+        /**
+         * 0.6.1: false: the start screen lets the TV's screensaver and sleep start (only a page, a video, a film or a
+         * mirrored screen keeps the screen on). true: the screen stays on all the time, as up to 0.6.0.
+         */
+        const val KEEP_SCREEN_ON_WHEN_IDLE = false
+        /** 0.6.1: how long a cast that came while Tab Cast TV was hidden waits for it to come to the front. */
+        const val FRONT_WAIT_MS = 2500L
+        /** 0.6.1: tablet-sent logins ("Open on TV with my login") last this long on the TV (30 days). */
+        const val COOKIE_MAX_AGE_S = 30 * 24 * 3600
     }
 
     private val scope = MainScope()
@@ -116,8 +122,23 @@ class TvActivity : Activity() {
     @VisibleForTesting val linkPort: Int? get() = server?.localPort
     @VisibleForTesting val webPort: Int? get() = webRemote?.port
 
+    /**
+     * 0.6.1: the screen stays on only while something is shown (a page, a video, a film, a mirrored screen), not on
+     * the start screen: there the TV's own screensaver and sleep take over again.
+     */
     @VisibleForTesting var mode = "idle"
+        private set(v) {
+            val was = field
+            field = v
+            if (v == "idle" && !KEEP_SCREEN_ON_WHEN_IDLE) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (was == "idle" && v != "idle" && hidden) castWhileHidden(v)
+        }
+    /** 0.6.1: the activity is in front (resumed); false behind the screensaver, while the TV sleeps or another app shows. */
+    @VisibleForTesting var inFront = false
         private set
+    /** Stopped since it was last in front (not before the first start). */
+    private var hidden = false
     private val autoPlayed = HashSet<String>()
     private var pageVideo: Triple<Double, Double?, Boolean>? = null // pos, dur, paused (the page's own player)
     private var loading = false
@@ -133,17 +154,22 @@ class TvActivity : Activity() {
     private val audio by lazy { getSystemService(AudioManager::class.java) }
     /** Our own playback level 0..1, used when the TV's media volume can't be changed by an app (see [volume]). */
     private var appVolume = 1.0
-    /** 0.4.0: films from the tablet (rolling cache + positions) and the one playing, if any. */
+    /** 0.4.0: films from the tablet (rolling cache + positions); 0.6.1: the one on the screen in [filmPlayer]. */
     private lateinit var films: TvFilms
-    @VisibleForTesting var film: TvFilms.Film? = null
-        private set
-    private var lastPosSave = 0L
+    private lateinit var filmPlayer: TvFilmPlayer
+    @VisibleForTesting val film: TvFilms.Film? get() = filmPlayer.film
     /** 0.5.0: the tablet's mirrored screen (mode "mirror"). */
     private lateinit var mirrorView: android.view.SurfaceView
     @Volatile private var mirror: TvMirror? = null
+    /** 0.6: whose screen is mirrored (the web remote says so). */
+    @Volatile private var mirrorFromMac = false
     private var lastKeyAsk = 0L
+    /** 0.6.1: the page renderer died while a page's video played full screen: Back loads this page again. */
+    private var lostPage: String? = null
+    private var webDestroyed = false
     /** 0.5.1: Tab Cast TV updates itself from its F-Droid repo (no Droid-ify). */
-    private lateinit var updates: TvUpdates
+    @VisibleForTesting lateinit var updates: TvUpdates
+        private set
     private lateinit var updateButton: android.widget.Button
     private lateinit var updateLine: TextView
     private var lastUpdateState = ""
@@ -153,7 +179,6 @@ class TvActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         web = WebView(this)
         start = TvStart(this)
         films = TvFilms(this)
@@ -170,7 +195,8 @@ class TvActivity : Activity() {
             })
         }
         home = TvHome(this, start, { pairing }, onOpen = { open(it) },
-            onPair = { pairing.showPin("Pair a device (on the TV)") }, onPaired = { pairedDevices() }, onUpdate = { askUpdate() })
+            onPair = { pairing.showPin("Pair a device (on the TV)") }, onPaired = { pairedDevices() }, onUpdate = { askUpdate() },
+            onForgetLogins = { askForgetLogins() })
         idle = home.root
         idleInfo = home.info
         idleCredits = home.credits
@@ -206,6 +232,20 @@ class TvActivity : Activity() {
         }
         setContentView(root)
 
+        setupWeb()
+        player = TvPlayer(this, playerView, onChange = { main.post { sendStatus() } }, onError = { e -> main.post { playerFailed(e) } })
+        filmPlayer = TvFilmPlayer(films, player, main, bg, filmHost)
+        player.onSubtitlesFailed = { main.post { note(SUBS_FAILED); sendStatus() } }
+        showIdle()
+        intent?.dataString?.takeIf { Urls.isHttp(it) }?.let { open(it) }
+        main.post(statusTick)
+        main.post(dailyCheck)
+        AdBlock.deferWhile = { mode == "player" }
+        pairing.onPin = { pin, why -> main.post { showPin(pin, why) } }
+    }
+
+    /** The page's WebView and its catcher (again after a renderer loss, see [Client.onRenderProcessGone]). */
+    private fun setupWeb() {
         catcher = WebCatcher(this, web, scope, TvCatcherHost)
         catcher.setup()
         // Pop-ups: no new windows at all (window.open is refused, see Chrome.onCreateWindow).
@@ -223,16 +263,24 @@ class TvActivity : Activity() {
                 sendStatus()
             }
         }
-        player = TvPlayer(this, playerView, onChange = { main.post { sendStatus() } }, onError = { e -> main.post { playerFailed(e) } })
-        player.onEnded = { main.post { filmEnded() } }
-        player.onTracks = { main.post { filmTracks() } }
-        player.onSubtitlesFailed = { main.post { note(SUBS_FAILED); sendStatus() } }
-        showIdle()
-        intent?.dataString?.takeIf { Urls.isHttp(it) }?.let { open(it) }
-        main.post(statusTick)
-        main.post(dailyCheck)
-        AdBlock.deferWhile = { mode == "player" }
-        pairing.onPin = { pin, why -> main.post { showPin(pin, why) } }
+    }
+
+    /**
+     * 0.6.1: the page renderer died (Android took its memory, or it crashed) while a film, a mirrored screen or a page's
+     * video in the TV's player is on the screen: a new, empty WebView takes the old one's place and what plays goes on.
+     * 0.5.x recreated the whole activity, which also ended the film or the mirroring.
+     */
+    private fun replaceWebView(gone: WebView) {
+        val url = gone.url?.takeIf { Urls.isHttp(it) }
+        (gone.parent as? android.view.ViewGroup)?.removeView(gone)
+        try { gone.destroy() } catch (_: Throwable) {}
+        web = WebView(this).apply { visibility = View.INVISIBLE }
+        root.addView(web, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        setupWeb()
+        catcher.refreshAdLevel()
+        // A page's video plays in our player: Back loads its page again (film and mirroring have no page).
+        lostPage = url.takeIf { mode == "player" && !filmPlayer.active }
+        AppLog.i("page renderer replaced; ${if (filmPlayer.active) "the film" else mode} plays on")
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -250,23 +298,78 @@ class TvActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        inFront = true
+        hidden = false
+    }
+
+    override fun onPause() {
+        inFront = false
+        super.onPause()
+    }
+
+    /**
+     * 0.6.1: the link and the web remote keep listening while the activity is only stopped (the start screen now lets
+     * the screensaver start, which stops it): a cast then wakes the screen ([castWhileHidden]). They close when the
+     * activity finishes.
+     */
     override fun onStop() {
+        stopPreview()
+        hidden = true
+        if (isFinishing) stopServers()
+        super.onStop()
+    }
+
+    private fun stopServers() {
         server?.stop()
         server = null
         webRemote?.stop()
         webRemote = null
         peer = null
-        stopPreview()
-        super.onStop()
+    }
+
+    /**
+     * 0.6.1: a page, film or mirrored screen came while Tab Cast TV is hidden (screensaver, the TV asleep, another app):
+     * wake the screen and ask for the front. The screensaver then ends and Tab Cast TV shows it. If it isn't in front
+     * after [FRONT_WAIT_MS] (another app is), it doesn't play out of sight: back to the start screen, and the remotes
+     * read why.
+     */
+    private fun castWhileHidden(what: String) {
+        AppLog.i("$what while Tab Cast TV is hidden: waking the screen")
+        try {
+            @Suppress("DEPRECATION") // the only wake lock that turns the screen on; held 5 s
+            getSystemService(android.os.PowerManager::class.java)
+                .newWakeLock(android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK or android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP, "tabcast:cast")
+                .acquire(5_000)
+        } catch (e: Exception) { AppLog.e("wake the screen", e) }
+        try {
+            startActivity(Intent(this, TvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+        } catch (e: Exception) { AppLog.e("to the front", e) }
+        main.removeCallbacks(frontCheck)
+        main.postDelayed(frontCheck, FRONT_WAIT_MS)
+    }
+
+    private val frontCheck = Runnable {
+        if (inFront || mode == "idle" || isFinishing) return@Runnable
+        AppLog.i("Tab Cast TV didn't come to the front: not playing out of sight")
+        close()
+        lastError = "Tab Cast TV isn't open on the TV: open it there, then cast again"
+        sendStatus()
     }
 
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
+        stopServers()
         mirror?.release(); mirror = null
-        film?.let { saveFilmPosition(); it.cache.close() } // the cache stays on disk: the same film resumes from it
+        // The cache stays on disk: the same film resumes from it. A film still starting is dropped.
+        val f = film
+        filmPlayer.savePosition()
+        filmPlayer.close(save = false)
+        f?.cache?.close()
         player.release()
         (web.parent as? android.view.ViewGroup)?.removeView(web)
-        web.destroy()
+        if (!webDestroyed) web.destroy()
         scope.cancel()
         worker.quitSafely()
         super.onDestroy()
@@ -362,7 +465,7 @@ class TvActivity : Activity() {
                 // 0.3.3: the tablet waits for this (a silent dead link is reconnected and the command sent again).
                 kv["id"]?.let { p.sendKv(Wire.ACK, "id" to it); sendStatus() }
             }
-            Wire.FILE -> playFilm(kv)
+            Wire.FILE -> { player.volume = appVolume.toFloat(); filmPlayer.play(kv) }
             Wire.VIDEO_CONFIG -> startMirror(kv["w"]?.toIntOrNull() ?: 960, kv["h"]?.toIntOrNull() ?: 720,
                 kv["codec"]?.takeIf { it in setOf("vp8", "h264", "hevc") } ?: "vp8", kv["source"] == "mac")
             Wire.AUDIO_CONFIG -> mirror?.configureAudio(kv["rate"]?.toIntOrNull() ?: 48_000, kv["channels"]?.toIntOrNull() ?: 2)
@@ -388,7 +491,7 @@ class TvActivity : Activity() {
 
     private val statusTick = object : Runnable {
         override fun run() {
-            filmTick()
+            filmPlayer.tick()
             // Mirroring: the TV's side every 30 s, logged by the tablet ("mirror: TV says …").
             mirror?.let { mr -> if (SystemClock.elapsedRealtime() / 1000 % 30 == 0L) peer?.send(Wire.STATS, Wire.kv(*mr.stats().toList().toTypedArray())) }
             sendStatus()
@@ -417,15 +520,25 @@ class TvActivity : Activity() {
     private val mirrorCodecs: String by lazy { TvMirror.decodable() }
 
     private fun startMirror(w: Int, h: Int, codec: String = "vp8", fromMac: Boolean = false) {
-        closeFilm(save = true)
+        filmPlayer.close(save = true)
         leavePlayer(resume = false)
         exitCustomView()
         if (mode == "page" || mode == "inpage") { catcher.command("pause"); web.loadUrl("about:blank"); catcher.newPage("about:blank") }
         mirror?.release()
-        val mr = TvMirror(onNeedKey = {
+        lateinit var mr: TvMirror
+        mr = TvMirror(onNeedKey = {
             val now = SystemClock.elapsedRealtime()
             if (now - lastKeyAsk > 400) { lastKeyAsk = now; peer?.send(Wire.KEYFRAME) }
+        }, onFailed = { why ->
+            // 0.6.1: the decoder fails again and again: stop rather than loop; the tablet sees mode idle.
+            main.post {
+                if (mirror !== mr) return@post
+                lastError = "Mirroring stopped: $why"
+                stopMirror(why)
+                note("Mirroring stopped: $why", 12_000)
+            }
         })
+        mirrorFromMac = fromMac
         mr.volume = appVolume.toFloat()
         mirror = mr
         // Letterbox the picture (the tablet's 4:3, a Mac window's own shape) in the TV's 16:9 screen.
@@ -438,6 +551,7 @@ class TvActivity : Activity() {
         idle.visibility = View.GONE
         web.visibility = View.INVISIBLE
         mode = "mirror"
+        lostPage = null
         AppLog.i("mirror: ${if (fromMac) "the Mac's" else "the tablet's"} screen, ${w}x$h $codec")
         note(if (fromMac) "The Mac's screen" else "The tablet's screen")
         sendStatus()
@@ -454,15 +568,16 @@ class TvActivity : Activity() {
     }
 
     private fun statusMap(): Map<String, String> {
-        val f = film?.takeIf { mode == "player" }
+        // A film, also while it starts (its cache opens on the worker): the remotes show the film's controls.
+        val f = filmPlayer.takeIf { it.active && mode == "player" }
         val (pos, dur, playing) = when {
             mode == "player" -> Triple(player.position, player.duration, player.playing)
             else -> pageVideo?.let { Triple(it.first, it.second, !it.third) } ?: Triple(null, null, false)
         }
         val vol = shownVolume()
         return listOf(
-            Status.URL to (if (mode == "idle" || f != null) "" else web.url ?: ""),
-            Status.TITLE to (if (mode == "idle") "" else f?.name ?: web.title ?: ""),
+            Status.URL to (if (mode == "idle" || mode == "mirror" || f != null) "" else web.url ?: ""),
+            Status.TITLE to (if (mode == "idle" || mode == "mirror") "" else f?.title ?: web.title ?: ""),
             Status.MODE to mode,
             Status.PLAYING to playing,
             Status.POS to pos?.let { (it * 10).roundToInt() / 10.0 },
@@ -482,144 +597,30 @@ class TvActivity : Activity() {
             Status.ADS_READY to (AdBlock.engine != null),
             Status.UPDATE to (updates.available?.name ?: ""),
             Status.UPDATE_STATE to updates.state).filter { it.second != null }.associate { it.first to it.second.toString() } +
-            (f?.let { filmStatus(it, pos ?: 0.0) } ?: emptyMap())
+            (if (f != null) filmPlayer.status(pos ?: 0.0) else emptyMap())
     }
 
     // -------------------------------------------------------------------------------------- films (0.4.0)
 
-    /** STATUS of a film: how much of it the TV holds, whether it waits for the tablet, tracks. */
-    private fun filmStatus(f: TvFilms.Film, pos: Double): Map<String, String> {
-        val st = f.cache.stats()
-        val a = player.audioTracks()
-        val t = player.textTracks()
-        return listOf(
-            Status.KIND to "file",
-            Status.FILE_ID to f.ref,
-            Status.HELD_TO to f.heldTo(pos)?.let { (it * 10).roundToInt() / 10.0 },
-            Status.HELD to (st.cached * 1000 / st.size.coerceAtLeast(1)) / 1000.0,
-            Status.COMPLETE to st.complete,
-            Status.WAITING to (st.waiting && player.buffering),
-            Status.FREE to films.free(),
-            Status.CACHE to dk.pennico.tabcast.link.FilmCache.budgetFor(st.cached, films.free()),
-            Status.A_TRACKS to a.joinToString("|") { it.label.replace('|', '/') },
-            Status.A_TRACK to a.indexOfFirst { it.selected },
-            Status.S_TRACKS to t.joinToString("|") { it.label.replace('|', '/') },
-            Status.S_TRACK to t.indexOfFirst { it.selected },
-            Status.NO_SOUND to player.noSound(),
-        ).filter { it.second != null }.associate { it.first to it.second.toString() }
-    }
-
-    /** Wire.FILE: play a film the tablet serves, through the TV's rolling cache. */
-    private fun playFilm(kv: Map<String, String>) {
-        val rate = kv["rate"]?.toDoubleOrNull()
-        val same = film?.takeIf { it.ref == films.refOf(kv) && mode == "player" }
-        if (same != null) {
-            // The same film again (the tablet app restarted and serves it at a new address): keep playing, fetch from there.
-            kv["url"]?.takeIf { it.startsWith("http") && it != same.cache.url }?.let { u ->
-                same.cache.url = u
-                AppLog.i("film \"${same.name}\": the tablet serves it again at a new address; playing on")
-            }
-            rate?.let { same.cache.rateBitsPerSec = (it * 1_000_000).toLong() }
-            // 0.5.1: subtitles chosen on the tablet while the film plays: fetch them, go on from the same place with them.
-            val subs = kv["subs"]?.takeIf { it.startsWith("http") }
-            if (subs != null && subs != same.subsUrl) {
-                same.subsUrl = subs; same.subsMime = kv["subsmime"]
-                bg.post {
-                    val got = films.fetchSubtitles(same)
-                    main.post {
-                        if (film !== same || mode != "player") return@post
-                        if (got == null) { note("The TV couldn't get the subtitles from the tablet"); return@post }
-                        val at = player.position * 1000
-                        player.playFilm(same.uri, films.mime(same), films.subtitles(same), FilmRouting(same.cache, FilmRouting.http()), at.toLong(), same.name)
-                        note("Subtitles on")
-                    }
-                }
-                return
-            }
-            note(same.name)
-            sendStatus()
-            return
+    /** 0.6.1: what [TvFilmPlayer] needs from the screen. */
+    private val filmHost = object : TvFilmPlayer.Host {
+        override fun takeScreen() {
+            stopMirror("a film starts")
+            leavePlayer(resume = false)
+            exitCustomView()
+            if (mode != "idle") { catcher.command("pause"); web.loadUrl("about:blank"); catcher.newPage("about:blank") }
+            lostPage = null
+            idle.visibility = View.GONE
+            web.visibility = View.INVISIBLE
+            mode = "player"
         }
-        stopMirror("a film starts")
-        closeFilm(save = true)
-        leavePlayer(resume = false)
-        exitCustomView()
-        if (mode != "idle") { catcher.command("pause"); web.loadUrl("about:blank"); catcher.newPage("about:blank") }
-        val f = films.start(kv, rate) ?: run { AppLog.i("film: bad FILE message (${kv.keys})"); note("The tablet sent a file the TV can't open"); return }
-        film = f
-        val startMs = films.resumeAt(f.id)
-        lastError = null
-        player.volume = appVolume.toFloat()
-        val begin = {
-            if (film === f) player.playFilm(f.uri, films.mime(f), films.subtitles(f), FilmRouting(f.cache, FilmRouting.http()), startMs, f.name)
-        }
-        // 0.5.1: the subtitle file first (a few kB), so the player has it from the start and while the tablet sleeps.
-        if (f.subsUrl != null) bg.post { films.fetchSubtitles(f); main.post(begin) } else begin()
-        idle.visibility = View.GONE
-        web.visibility = View.INVISIBLE
-        mode = "player"
-        note(if (startMs > 0) "${f.name} · from ${fmt(startMs / 1000.0)}" else f.name)
-        sendStatus()
-    }
-
-    /** Ends the film on the screen (Back, Close, another page or film); its cache and position stay. */
-    private fun closeFilm(save: Boolean) {
-        val f = film ?: return
-        if (save) saveFilmPosition()
-        film = null
-        player.release()
-        bg.post { f.cache.close() }
-        AppLog.i("film \"${f.name}\" closed (position kept)")
-    }
-
-    private fun saveFilmPosition() {
-        val f = film ?: return
-        if (!player.active) return
-        films.savePosition(f.id, player.position, player.duration)
-    }
-
-    private fun filmEnded() {
-        val f = film ?: return
-        film = null
-        player.release()
-        bg.post { films.finished(f) }
-        showIdle()
-        note("Finished: ${f.name}")
-        sendStatus()
-    }
-
-    private fun filmTracks() {
-        val f = film ?: return
-        player.duration?.let { f.duration = it }
-        player.noSound()?.let { why ->
-            if (lastError != why) { lastError = why; AppLog.i("film: $why"); note(why) }
-        }
-    }
-
-    private var waitingShown = false
-
-    /** Once a second while a film plays: position saved every 10 s; "Waiting for the tablet" while it waits. */
-    private fun filmTick() {
-        val f = film ?: return
-        if (mode != "player") return
-        player.duration?.let { f.duration = it }
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastPosSave > 10_000 && player.playing) { lastPosSave = now; saveFilmPosition() }
-        val waiting = f.cache.stats().waiting && player.buffering
-        if (waiting) {
-            if (!waitingShown) AppLog.i("film: waiting for the tablet at ${fmt(player.position)} (${f.cache.stats().lastError})")
-            waitingShown = true
-            note("Waiting for the tablet… (wake it up; the film goes on by itself)")
-        } else if (waitingShown) {
-            waitingShown = false
-            AppLog.i("film: the tablet answers again; playing on")
-            note("Playing on")
-        }
-    }
-
-    private fun fmt(sec: Double): String {
-        val s = sec.toLong()
-        return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+        override fun showIdle() = this@TvActivity.showIdle()
+        override val showing: Boolean get() = mode == "player"
+        override fun note(s: String, ms: Long) = this@TvActivity.note(s, ms)
+        override var error: String?
+            get() = lastError
+            set(v) { lastError = v }
+        override fun changed() = sendStatus()
     }
 
     private fun sendCaught() {
@@ -658,7 +659,8 @@ class TvActivity : Activity() {
     private fun open(url: String) {
         AppLog.i("open $url")
         stopMirror("a page opens")
-        closeFilm(save = true)
+        filmPlayer.close(save = true)
+        lostPage = null
         start.opened(url, null)
         openedUrl = url
         leavePlayer(resume = false)
@@ -677,7 +679,8 @@ class TvActivity : Activity() {
 
     private fun close() {
         stopMirror("Close")
-        closeFilm(save = true)
+        filmPlayer.close(save = true)
+        lostPage = null
         leavePlayer(resume = false)
         exitCustomView()
         catcher.command("pause")
@@ -707,7 +710,7 @@ class TvActivity : Activity() {
     }
 
     private fun playNative(c: Candidate, auto: Boolean) {
-        if (film != null) return // a film plays: page videos don't take over
+        if (filmPlayer.active) return // a film plays: page videos don't take over
         exitCustomView()
         catcher.restoreInPage()
         catcher.command("pause")
@@ -724,25 +727,15 @@ class TvActivity : Activity() {
 
     private fun playerFailed(e: String) {
         if (mode != "player") return
-        film?.let { f ->
-            // A film never ends in an error that needs a human: prepare again where it was, with growing pauses.
-            // Except when the file itself can't be read or decoded here (not a network matter): say so and stop.
-            f.errors++
-            if (("PARSING" in e || "DECOD" in e || "UNSUPPORTED" in e) && f.errors >= 2) {
-                lastError = "The TV can't play this file ($e)"
-                AppLog.i("film: giving up, the TV can't play \"${f.name}\" ($e)")
-                note(lastError!!)
-                sendStatus()
-                return
-            }
-            val wait = (3000L shl (f.errors - 1).coerceAtMost(3)).coerceAtMost(30_000)
-            lastError = "Trying again in ${wait / 1000} s ($e)"
-            AppLog.i("film: player error #${f.errors} ($e); preparing again in ${wait / 1000} s")
-            main.postDelayed({ if (film === f) { player.retry(); lastError = null; sendStatus() } }, wait)
+        if (filmPlayer.active && filmPlayer.failed(e)) return
+        lastError = "TV player: $e"
+        if (lostPage != null) {
+            // The page went with its renderer: its own player isn't there to fall back to. Load the page again.
+            leavePlayer(resume = true)
+            note("The TV's player couldn't play it; the page loads again")
             sendStatus()
             return
         }
-        lastError = "TV player: $e"
         player.release()
         web.visibility = View.VISIBLE
         // Fall back to the page's own player, stretched over the screen.
@@ -761,13 +754,15 @@ class TvActivity : Activity() {
             mode = "page"
             if (resume) web.requestFocus()
         }
+        // 0.6.1: the page was lost with its renderer while its video played here: Back opens it again.
+        lostPage?.let { u -> lostPage = null; if (resume) { AppLog.i("back to the page (loaded again after the renderer loss)"); web.loadUrl(u) } }
     }
 
     private fun back() {
         when {
             customView != null -> exitCustomView()
             mirror != null -> { stopMirror("Back on the TV"); note("Mirroring ended") }
-            film != null -> { val n = film?.name; close(); note("Stopped $n · the position is kept") }
+            filmPlayer.active -> { val n = film?.name ?: "the film"; close(); note("Stopped $n · the position is kept") }
             mode == "player" || mode == "inpage" -> { leavePlayer(resume = true); note("Back on the page") }
             mode == "page" && web.canGoBack() -> web.goBack()
             mode == "page" -> close()
@@ -788,11 +783,12 @@ class TvActivity : Activity() {
             Cmd.VOLUME -> x?.let { volume(null, it) }
             Cmd.VOLUME_BY -> volume(if ((x ?: 1.0) > 0) 1 else -1, null)
             Cmd.BACK -> back()
-            Cmd.RELOAD -> if (film == null) { if (inPlayer) leavePlayer(resume = true); web.reload() }
+            Cmd.RELOAD -> if (!filmPlayer.active) { if (inPlayer) leavePlayer(resume = true); web.reload() }
             Cmd.CLOSE -> close()
             Cmd.PLAY_NATIVE -> playableCandidates().firstOrNull()?.let { playNative(it, auto = false) } ?: note("No video found on this page yet: press play on it first")
             Cmd.CANDIDATE -> x?.toInt()?.let { i -> playableCandidates().getOrNull(i)?.let { playNative(it, auto = false) } }
-            Cmd.PLAY_IN_PAGE -> if (film == null) {
+            Cmd.PLAY_IN_PAGE -> if (!filmPlayer.active && lostPage != null) leavePlayer(resume = true)
+            else if (!filmPlayer.active) {
                 player.release()
                 web.visibility = View.VISIBLE
                 mode = "inpage"
@@ -829,15 +825,8 @@ class TvActivity : Activity() {
                 note("Report sent to the tablet")
             }
             Cmd.UPDATE -> if (v == "install") startUpdate(fromTv = false) else updates.check(force = true)
-            Cmd.AUDIO -> x?.toInt()?.let {
-                if (player.selectAudio(it)) AppLog.i("film: audio track $it")
-                else { AppLog.i("film: audio track $it refused (can't play here)"); note(CANT_PLAY_SOUND) }
-            }
-            Cmd.SUBS -> {
-                val i = x?.toInt() ?: -1
-                if (player.selectText(i)) AppLog.i("film: subtitles ${if (i < 0) "off" else "track $i"}")
-                else { AppLog.i("film: subtitle track $i refused (can't be shown here)"); note(CANT_SHOW_SUBS) }
-            }
+            Cmd.AUDIO -> x?.toInt()?.let { filmPlayer.audio(it) }
+            Cmd.SUBS -> filmPlayer.subtitles(x?.toInt() ?: -1)
             else -> AppLog.i("unknown command $c")
         }
         sendStatus()
@@ -944,13 +933,39 @@ class TvActivity : Activity() {
         }
     }
 
-    /** "Open on TV with my login": the tablet's cookies for that one site (values never logged). */
+    /**
+     * "Open on TV with my login": the tablet's cookies for that one site (values never logged). 0.6.1: Secure for an
+     * https page (the tablet's copy loses that flag, so the TV would send them over plain http too), and gone after
+     * [COOKIE_MAX_AGE_S]; "Forget logins on this TV" removes them before that.
+     */
     private fun setCookies(url: String, cookies: String) {
         val cm = CookieManager.getInstance()
         val parts = cookies.split(';').map { it.trim() }.filter { it.indexOf('=') > 0 }
-        for (c in parts) cm.setCookie(url, "$c; Path=/")
+        val secure = if (url.startsWith("https://", ignoreCase = true)) "; Secure" else ""
+        for (c in parts) cm.setCookie(url, "$c; Path=/; Max-Age=$COOKIE_MAX_AGE_S$secure")
         cm.flush()
         AppLog.i("cookies from the tablet for ${Urls.host(url)}: ${parts.size} (${parts.joinToString(",") { it.substringBefore('=') }.take(200)})")
+    }
+
+    /** 0.6.1: "Forget logins on this TV": every cookie and site's stored data in the TV's browser. */
+    @VisibleForTesting fun forgetLogins(from: String) {
+        val cm = CookieManager.getInstance()
+        cm.removeAllCookies(null)
+        cm.flush()
+        try { android.webkit.WebStorage.getInstance().deleteAllData() } catch (e: Exception) { AppLog.e("forget logins: site data", e) }
+        try { web.clearFormData(); android.webkit.WebViewDatabase.getInstance(this).clearHttpAuthUsernamePassword() } catch (e: Exception) { AppLog.e("forget logins: forms", e) }
+        AppLog.i("logins and site data on the TV forgotten ($from)")
+        note("Logins forgotten: the TV's browser is signed out of every site")
+        if (mode == "page" || mode == "inpage") web.reload()
+        sendStatus()
+    }
+
+    private fun askForgetLogins() {
+        android.app.AlertDialog.Builder(this).setTitle("Forget logins on this TV?")
+            .setMessage("Signs the TV's browser out of every site: its cookies (also those sent with \"Open on TV with my " +
+                "login\") and the sites' stored data go. Pairing and your sites stay.")
+            .setPositiveButton("Forget") { _, _ -> forgetLogins("on the TV") }
+            .setNegativeButton("Keep", null).show()
     }
 
     // ------------------------------------------------------------------------------------------------ preview
@@ -1069,9 +1084,12 @@ class TvActivity : Activity() {
         sendStatus()
     }
 
-    /** "Update to x.y.z" on the TV: what's new, then the update. */
-    private fun askUpdate() {
-        val r = updates.available ?: return
+    /**
+     * The start screen's update entry: "Check for updates" looks at the repo now (0.6.1: it did nothing before, as no
+     * update was known yet); "Update to x.y.z" shows what's new, then updates.
+     */
+    @VisibleForTesting fun askUpdate() {
+        val r = updates.available ?: run { updates.check(force = true); return }
         android.app.AlertDialog.Builder(this).setTitle("Update Tab Cast TV to ${r.name}?")
             .setMessage((if (r.whatsNew.isNotBlank()) "What's new:\n${r.whatsNew}\n\n" else "") +
                 "Now: ${BuildConfig.VERSION_NAME}. Tab Cast TV closes while it updates: open it again from the home screen.")
@@ -1107,7 +1125,7 @@ class TvActivity : Activity() {
 
     private fun beginInstall() {
         // The process ends when Android replaces the app: keep the film's place first.
-        if (film != null) saveFilmPosition()
+        filmPlayer.savePosition()
         updates.install()
     }
 
@@ -1133,14 +1151,27 @@ class TvActivity : Activity() {
             start.addSite(title ?: (if (u == stateCache[Status.URL]) stateCache[Status.TITLE] else null) ?: "", u)
         }
         override fun removeSite(url: String) = start.removeSite(url)
+        override fun forgetLogins(from: String) = main.post { this@TvActivity.forgetLogins(from) }.let {}
+        override fun mirrorSource(): String? = if (mirror != null) (if (mirrorFromMac) "mac" else "tablet") else null
     }
 
     // -------------------------------------------------------------------------------------------- small helpers
 
     private val hideNote = Runnable { note.visibility = View.GONE }
 
+    /**
+     * A short message over the screen. 0.6.1: on the start screen it takes the place of the bottom bar's hints, one
+     * line, so it never hides a button the D-pad can reach (it used to sit over the list and the sidebar for up to 12 s).
+     */
     private fun note(s: String, ms: Long = 4000) {
         note.text = s
+        val onHome = mode == "idle"
+        note.layoutParams = if (onHome) FrameLayout.LayoutParams(MATCH_PARENT, dp(TvHome.BOTTOM_BAR_DP), Gravity.BOTTOM)
+            else FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(40) }
+        note.textSize = if (onHome) 15f else 22f
+        note.maxLines = if (onHome) 1 else Int.MAX_VALUE
+        note.ellipsize = if (onHome) android.text.TextUtils.TruncateAt.END else null
+        note.setPadding(dp(20), if (onHome) 0 else dp(12), dp(20), if (onHome) 0 else dp(12))
         note.visibility = View.VISIBLE
         main.removeCallbacks(hideNote)
         main.postDelayed(hideNote, ms)
@@ -1230,9 +1261,18 @@ class TvActivity : Activity() {
         }
 
         override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
-            AppLog.i("page renderer gone (${if (detail.didCrash()) "crashed" else "stopped by Android, low memory"}); restarting")
+            val why = if (detail.didCrash()) "crashed" else "stopped by Android, low memory"
+            if (view !== web) return true // an old WebView, already replaced
+            // 0.6.1: a film, a mirrored screen or a page's video in our player goes on with a new WebView behind it.
+            if (filmPlayer.active || mirror != null || mode == "player") {
+                AppLog.i("page renderer gone ($why) while ${if (filmPlayer.active) "a film" else mode} plays; new WebView")
+                replaceWebView(view)
+                return true
+            }
+            AppLog.i("page renderer gone ($why); restarting")
             (view.parent as? android.view.ViewGroup)?.removeView(view)
             try { view.destroy() } catch (_: Throwable) {}
+            webDestroyed = true
             recreate()
             return true
         }

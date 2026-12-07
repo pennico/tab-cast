@@ -135,7 +135,7 @@
       <div id="pageUrl" class="url"></div>
       <div style="height:10px"></div>
       <div id="pic" class="pic"><img id="picImg" alt=""><div id="picNote" class="note">Nothing open on the TV</div></div>
-      <p class="muted" style="margin:6px 0 0">Tap the picture to click on the TV page · drag to scroll · hold for a long tap</p>
+      <p id="tapHint" class="muted" style="margin:6px 0 0">Tap the picture to click on the TV page · drag to scroll · hold for a long tap</p>
 
       <div id="suggest" class="banner hidden">
         The video doesn't start? Ad blocking may be in the way on this site.
@@ -146,8 +146,8 @@
         <div><button id="jumpOpen">Open anyway</button></div>
       </div>
 
-      <div class="seek"><span id="pos">0:00</span><input id="seek" type="range" min="0" max="1" step="1" value="0" disabled><span id="dur"></span></div>
-      <div class="controls">
+      <div id="seekRow" class="seek"><span id="pos">0:00</span><input id="seek" type="range" min="0" max="1" step="1" value="0" disabled><span id="dur"></span></div>
+      <div id="playRow" class="controls">
         <button class="icon" data-cmd="seekby" data-v="-10" aria-label="Back 10 seconds">−10 s</button>
         <button class="icon" id="playBtn" data-cmd="toggle" aria-label="Play or pause"></button>
         <button class="icon" data-cmd="seekby" data-v="30" aria-label="Forward 30 seconds">+30 s</button>
@@ -155,6 +155,19 @@
       <div class="grid2">
         <button data-cmd="volumeby" data-v="-1">Vol −</button>
         <button data-cmd="volumeby" data-v="1">Vol +</button>
+      </div>
+      <!-- A film from the tablet: its sound and subtitle tracks (tracks this TV can't play are greyed out) -->
+      <div id="trackBox" class="hidden" style="margin-top:10px">
+        <label class="muted" for="soundSel">Sound</label>
+        <select id="soundSel"></select>
+        <div style="height:8px"></div>
+        <label class="muted" for="subsSel">Subtitles</label>
+        <select id="subsSel"></select>
+        <p id="trackHint" class="muted hidden">Greyed out: this TV can't play that track. For subtitles, choose a subtitle file on the tablet instead.</p>
+      </div>
+      <!-- A film or a mirrored screen: one Stop instead of the page's buttons -->
+      <div id="stopRow" class="hidden" style="margin-top:8px"><button id="stopBtn" class="big" data-cmd="close">Stop</button></div>
+      <div id="pageGrid" class="grid2" style="margin-top:8px">
         <button class="primary" data-cmd="native">Play full screen</button>
         <button data-cmd="inpage">Page's own player</button>
         <button id="videosBtn">Videos on the page</button>
@@ -163,7 +176,6 @@
         <button data-cmd="reload">Reload</button>
         <button data-cmd="close">Close page</button>
         <button id="adsBtn">Ad blocking…</button>
-        <button data-cmd="update">Check for updates</button>
       </div>
 
       <div id="videos" class="hidden" style="margin-top:12px"><h2>Videos on the TV page</h2><ul id="videoList" class="list"></ul></div>
@@ -196,13 +208,24 @@
       <p class="muted">For Safari on the iPhone: add any bookmark, then edit it and paste this as its address:</p>
       <code id="bookmarkletText"></code>
       <p class="muted">Apple Shortcut “Open on TV” (Share menu on the iPhone and the Mac): make a token for it here, then
-        import the shortcut (in your Tab Cast folder) and paste the address and the token when it asks.</p>
+        import an “Open on TV” shortcut (made with tools/make-shortcut.py from the Tab Cast source, see its README) and
+        paste the address and the token when it asks.</p>
       <button id="tokenBtn">Make a token for a Shortcut</button>
       <div id="tokenBox" class="hidden" style="margin-top:10px">
         <p class="muted">TV address</p><code id="tvAddr"></code>
         <p class="muted">Token (shown once; copy it now)</p><code id="tokenText" class="token"></code>
         <button id="copyToken" style="margin-top:8px">Copy the token</button>
       </div>
+    </details>
+
+    <details class="card" id="tvSettings">
+      <summary>This TV</summary>
+      <div class="grid2" style="margin-top:6px">
+        <button id="checkUpdates" data-cmd="update">Check for updates</button>
+        <button id="forgetLogins">Forget logins on this TV</button>
+      </div>
+      <p id="forgetMsg" class="muted">“Forget logins” signs the TV's browser out of every site (its cookies, also those
+        sent with “Open on TV with my login”, and the sites' stored data). Pairing and your sites stay.</p>
     </details>
 
     <details class="card" id="devicesCard">
@@ -237,7 +260,7 @@ function guessName() {
 
 const PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12.5-7.5z"/></svg>';
 const PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.5h4.2v15H6zm7.8 0H18v15h-4.2z"/></svg>';
-let st = {}, caught = [], paired = false, seeking = false, picRunning = false;
+let st = {}, caught = [], paired = false, seeking = false, picRunning = false, mirrorFrom = '';
 const openTarget = location.pathname === '/open' ? new URLSearchParams(location.search).get('url') : null;
 
 async function poll() {
@@ -247,7 +270,7 @@ async function poll() {
   if (!r.ok) { $('#conn').textContent = 'TV error ' + r.status; return; }
   const j = await r.json();
   if (!paired) { paired = true; showRemote(); loadStart(); }
-  st = j.status || {}; caught = j.caught || [];
+  st = j.status || {}; caught = j.caught || []; mirrorFrom = j.mirror || '';
   $('#tvName').textContent = j.tv || 'Tab Cast TV';
   $('#conn').textContent = (j.device ? j.device + ' · ' : '') + 'paired';
   render();
@@ -287,19 +310,32 @@ function render() {
   const sk = JSON.stringify(startData) + '|' + idle + '|' + (st.url || '');
   if (sk !== lastStartKey) { lastStartKey = sk; renderStart(idle ? $('#startIdle') : $('#startMore'), idle); }
   const film = st.kind === 'file' && mode === 'player';
+  // 0.6.1: a mirrored screen is a state of its own; a film and a mirrored screen have no page, so no page buttons.
+  const mirror = mode === 'mirror';
+  const page = !film && !mirror;
+  const whose = mirrorFrom === 'mac' ? "the Mac's screen" : "the tablet's screen";
   const fmt = s => { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
   // 0.4.0: a film from the tablet — how long the tablet is still needed, in plain words.
   const filmNote = !film ? '' : st.waiting === 'true' ? 'Waiting for the tablet: wake it up, the film goes on by itself'
     : st.complete === 'true' ? 'The whole film is on the TV: the tablet can sleep'
     : st.heldto ? 'On the TV up to ' + fmt(+st.heldto) : 'Copying to the TV…';
-  const label = film ? 'Playing a film from the tablet · ' + filmNote : { idle: 'Waiting', page: st.loading === 'true' ? 'Page loading…' : 'Page', player: 'Playing full screen' + (st.video ? ' · ' + st.video : ''), inpage: "The page's own player, full screen" }[mode] || mode;
+  const label = film ? 'Playing a film from the tablet · ' + filmNote : mirror ? 'Showing ' + whose : { idle: 'Waiting', page: st.loading === 'true' ? 'Page loading…' : 'Page', player: 'Playing full screen' + (st.video ? ' · ' + st.video : ''), inpage: "The page's own player, full screen" }[mode] || mode;
   const vol = st.vol ? ' · volume ' + Math.round(parseFloat(st.vol) * 100) + ' %' : '';
-  $('#mode').textContent = label + vol + (st.ads && !film ? ' · ads ' + st.ads + (st.adsready === 'false' ? ' (lists not loaded!)' : '') + (st.adsblocked && st.adsblocked !== '0' && mode !== 'idle' ? ' (' + st.adsblocked + ' blocked)' : '') : '');
-  $('#pageTitle').textContent = mode === 'idle' ? 'Nothing open on the TV' : (st.title || '');
-  $('#pageUrl').textContent = mode === 'idle' ? '' : (st.url || '');
-  const note = mode === 'idle' ? 'Nothing open on the TV' : film ? '▶ ' + (st.title || '') : mode === 'player' ? "Playing in the TV's own player (its picture isn't sent here)" : '';
+  $('#mode').textContent = label + vol + (st.ads && page ? ' · ads ' + st.ads + (st.adsready === 'false' ? ' (lists not loaded!)' : '') + (st.adsblocked && st.adsblocked !== '0' && mode !== 'idle' ? ' (' + st.adsblocked + ' blocked)' : '') : '');
+  $('#pageTitle').textContent = mode === 'idle' ? 'Nothing open on the TV' : mirror ? 'Mirroring' : (st.title || '');
+  $('#pageUrl').textContent = mode === 'idle' || mirror ? '' : (st.url || '');
+  const note = mode === 'idle' ? 'Nothing open on the TV' : film ? '▶ ' + (st.title || '') : mirror ? (mirrorFrom === 'mac' ? "The Mac's" : "The tablet's") + ' screen is on the TV'
+    : mode === 'player' ? "Playing in the TV's own player (its picture isn't sent here)" : '';
   $('#picNote').textContent = note; show($('#picNote'), !!note);
   if (mode === 'page' || mode === 'inpage') startPic(); else { picRunning = false; $('#picImg').removeAttribute('src'); }
+  show($('#tapHint'), mode === 'page' || mode === 'inpage');
+  show($('#seekRow'), !mirror); show($('#playRow'), !mirror);
+  show($('#pageGrid'), page);
+  show($('#stopRow'), !page);
+  $('#stopBtn').textContent = film ? 'Stop the film' : 'Stop mirroring';
+  if (!page) { show($('#videos'), false); show($('#typeBox'), false); show($('#adsBox'), false); }
+  show($('#trackBox'), film);
+  if (film) renderTracks();
   const dur = parseFloat(st.dur), pos = parseFloat(st.pos);
   if (!seeking) {
     $('#seek').disabled = !(dur > 0);
@@ -325,6 +361,40 @@ function render() {
   if (document.activeElement !== $('#adSite')) $('#adSite').value = st.adssite || 'default';
   if (document.activeElement !== $('#adAll') && st.adsglobal) $('#adAll').value = st.adsglobal;
 }
+
+// 0.6.1: the film's sound and subtitle tracks (STATUS atracks/stracks "a|b|c", atrack/strack the index or -1).
+// A track the TV marks "can't play here" is greyed out: the TV refuses it anyway (it would stop the film).
+const unplayable = (t) => /can't play here/.test(t);
+// The options are made again only when the TV's list changes (also while the picker is open: another film). The
+// choice follows the TV, except for 2 s after a pick here (a poll from before the pick would flick it back); a pick
+// the TV turns down (a track it can't play) so shows the TV's track again.
+function fillSelect(sel, list, current, off) {
+  const key = list.join('|') + '#' + off;
+  const focused = document.activeElement === sel;
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.innerHTML = '';
+    if (off) { const o = el('option', null, 'Off'); o.value = 'off'; sel.appendChild(o); }
+    list.forEach((t, i) => { const o = el('option', null, t); o.value = String(i); o.disabled = unplayable(t); sel.appendChild(o); });
+    if (!list.length && !off) { const o = el('option', null, 'No sound track'); o.value = ''; sel.appendChild(o); }
+  } else if (focused || Date.now() - (+sel.dataset.picked || 0) < 2000) return;
+  sel.value = current >= 0 ? String(current) : off ? 'off' : '';
+}
+function pickTrack(sel, c) {
+  sel.dataset.picked = String(Date.now());
+  sel.blur();
+  post('/api/cmd', { c, v: sel.value }).then(poll);
+}
+function renderTracks() {
+  const split = (s) => (s || '').split('|').filter((x) => x.trim() !== '');
+  const a = split(st.atracks), t = split(st.stracks);
+  fillSelect($('#soundSel'), a, parseInt(st.atrack ?? '-1', 10), false);
+  fillSelect($('#subsSel'), t, parseInt(st.strack ?? '-1', 10), true);
+  $('#soundSel').disabled = a.length < 2;
+  show($('#trackHint'), a.concat(t).some(unplayable));
+}
+$('#soundSel').addEventListener('change', () => pickTrack($('#soundSel'), 'audio'));
+$('#subsSel').addEventListener('change', () => pickTrack($('#subsSel'), 'subs'));
 
 // Live picture of the TV page: fetched ~3 times a second while it is visible (the TV makes them only then).
 async function startPic() {
@@ -406,7 +476,7 @@ function renderStart(box, idle) {
     });
     box.appendChild(g);
   } else box.appendChild(el('p', 'muted', 'The sites on the tablet\'s start page show up here once the tablet has connected to the TV.'));
-  if (st.mode && st.mode !== 'idle' && st.url) {
+  if (st.mode && st.mode !== 'idle' && st.mode !== 'mirror' && /^https?:/i.test(st.url || '')) {
     const add = el('button', null, 'Add the TV\'s page to your sites');
     add.style.marginTop = '8px';
     add.onclick = () => post('/api/sites/add', {}).then(loadStart);
@@ -448,6 +518,10 @@ $('#adAll').addEventListener('change', () => post('/api/cmd', { c: 'adlevel', v:
 $('#suggestOff').addEventListener('click', () => post('/api/cmd', { c: 'adsite', v: 'off' }).then(poll));
 $('#updateBtn').addEventListener('click', () => post('/api/cmd', { c: 'update', v: 'install' }).then(poll));
 $('#jumpOpen').addEventListener('click', () => post('/api/cmd', { c: 'openblocked' }).then(poll));
+$('#forgetLogins').addEventListener('click', () => {
+  if (!confirm('Forget logins on this TV? Its browser is signed out of every site.')) return;
+  post('/api/forget-logins').then((r) => { $('#forgetMsg').textContent = r.ok ? 'Done: the TV\'s browser is signed out of every site.' : 'The TV refused it (' + r.status + ').'; poll(); });
+});
 
 // Pairing
 $('#showPin').addEventListener('click', (e) => { e.preventDefault(); askCode(); $('#pinInput').focus(); });

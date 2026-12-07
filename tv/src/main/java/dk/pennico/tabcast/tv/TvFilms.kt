@@ -49,7 +49,12 @@ class TvFilms(ctx: Context) {
     @android.annotation.SuppressLint("UsableSpace")
     fun free(): Long = (root.takeIf { it.exists() } ?: root.parentFile)?.usableSpace ?: 0L
 
+    /** The thread the last [start] ran on (tests: never the main thread, it deletes and stats many files). */
+    @androidx.annotation.VisibleForTesting @Volatile var startedOn: String? = null
+        private set
+
     fun start(kv: Map<String, String>, rateMbit: Double?): Film? {
+        startedOn = Thread.currentThread().name
         val url = kv["url"]?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
         val size = kv["size"]?.toLongOrNull()?.takeIf { it > 0 } ?: return null
         val ref = refOf(kv) ?: return null
@@ -88,30 +93,50 @@ class TvFilms(ctx: Context) {
         MimeTypes.TEXT_VTT -> "vtt"; MimeTypes.TEXT_SSA -> "ass"; MimeTypes.APPLICATION_TTML -> "ttml"; else -> "srt" })
 
     /**
+     * What [fetchSubtitles] got: the file to play (null: none), whether it differs from the copy the TV had, and
+     * whether the tablet answered at all (false: [file] is the copy from before, if any).
+     */
+    class Subs(val file: File?, val changed: Boolean, val fetched: Boolean)
+
+    /**
      * 0.5.1: fetches the film's subtitle file from the tablet into the TV's own storage (blocking, a few kB; off the
      * main thread). When the tablet doesn't answer, the copy from an earlier start of the same film is used.
+     * 0.6.1: [Subs.changed] is false when the tablet sent the same bytes again (it serves the film and its subtitles
+     * at a new address after an app restart): the film then plays on without being prepared again.
      */
-    fun fetchSubtitles(f: Film): File? {
-        val u = f.subsUrl ?: return null
+    fun fetchSubtitles(f: Film): Subs {
+        val u = f.subsUrl ?: return Subs(null, false, false)
         val dest = subsPath(f)
         subsDir.mkdirs()
+        var changed = false
+        var fetched = false
         try {
             val c = java.net.URL(u).openConnection() as java.net.HttpURLConnection
             c.connectTimeout = 4000; c.readTimeout = 6000
             try {
                 if (c.responseCode != 200) throw java.io.IOException("HTTP ${c.responseCode}")
                 val b = c.inputStream.use { it.readBytes() }
-                val tmp = File(dest.path + ".part")
-                tmp.writeBytes(b)
-                if (!tmp.renameTo(dest)) throw java.io.IOException("rename")
-                AppLog.i("film \"${f.name}\": subtitles from the tablet, ${b.size} bytes (${subsMimeOf(f)})")
+                fetched = true
+                if (dest.isFile && dest.readBytes().contentEquals(b)) {
+                    AppLog.i("film \"${f.name}\": the same subtitles from the tablet again (${b.size} bytes)")
+                } else {
+                    val tmp = File(dest.path + ".part")
+                    tmp.writeBytes(b)
+                    if (!tmp.renameTo(dest)) throw java.io.IOException("rename")
+                    changed = true
+                    AppLog.i("film \"${f.name}\": subtitles from the tablet, ${b.size} bytes (${subsMimeOf(f)})")
+                }
             } finally { c.disconnect() }
         } catch (e: Exception) {
             AppLog.i("film \"${f.name}\": can't fetch the subtitles from the tablet ($e)${if (dest.isFile) "; using the copy from before" else ""}")
         }
         // Old copies of other films go (one film at a time on the TV).
         subsDir.listFiles()?.filter { !it.name.startsWith(f.id) }?.forEach { it.delete() }
-        return dest.takeIf { it.isFile && it.length() > 0 }.also { f.subsFile = it }
+        val file = dest.takeIf { it.isFile && it.length() > 0 }
+        // A different type of file for the same film (e.g. .srt, then .ass) is a change even with the old copy kept.
+        if (file != null && f.subsFile != file) changed = true
+        f.subsFile = file
+        return Subs(file, changed, fetched)
     }
 
     @OptIn(UnstableApi::class)

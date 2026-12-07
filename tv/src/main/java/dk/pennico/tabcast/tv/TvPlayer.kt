@@ -16,6 +16,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -59,6 +60,11 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
     var onTracks: () -> Unit = {}
     /** 0.5.4: the chosen subtitle track failed while playing; subtitles are off and the film plays on. */
     var onSubtitlesFailed: () -> Unit = {}
+    /** 0.6.1: how often [changeFilmSubtitles] ran (tests: a film is prepared again only for new subtitles). */
+    @androidx.annotation.VisibleForTesting var subtitleChanges = 0
+        private set
+    /** 0.6.1: the sound track chosen before new subtitles came; chosen again once the film's tracks are known. */
+    private var audioAgain: Int? = null
 
     /**
      * 0.4.0: a film from the tablet, read through the TV's rolling cache ([factory] routes `tabcast-film:` there),
@@ -67,14 +73,17 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
     fun playFilm(uri: String, mime: String?, subs: MediaItem.SubtitleConfiguration?, factory: androidx.media3.datasource.DataSource.Factory,
                  startMs: Long, title: String) {
         release()
-        val p = ExoPlayer.Builder(ctx).setMediaSourceFactory(DefaultMediaSourceFactory(ctx).setDataSourceFactory(factory)).build()
-        val item = MediaItem.Builder().setUri(uri).apply {
-            mime?.let { setMimeType(it) }
-            subs?.let { setSubtitleConfigurations(listOf(it)) }
-        }.build()
+        // 0.6.1: the film is already on the TV's disk: a short buffer is enough (the default holds up to 50 s, which for
+        // a 1080p remux is 100+ MB of the Chromecast's heap). Pages' streams keep the default.
+        val load = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(FILM_MIN_BUFFER_MS, FILM_MAX_BUFFER_MS, 2_500, 5_000)
+            .setTargetBufferBytes(FILM_BUFFER_BYTES)
+            .build()
+        val p = ExoPlayer.Builder(ctx).setLoadControl(load)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(ctx).setDataSourceFactory(factory)).build()
         listen(p, uri)
         p.volume = volume
-        p.setMediaItem(item, startMs.coerceAtLeast(0))
+        p.setMediaItem(filmItem(uri, mime, subs), startMs.coerceAtLeast(0))
         p.prepare()
         p.playWhenReady = true
         view.player = p
@@ -83,6 +92,32 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
         player = p
         label = title
         AppLog.i("TV player: film \"$title\" from ${startMs / 1000} s${if (subs != null) " with subtitles from the tablet" else ""}")
+    }
+
+    private fun filmItem(uri: String, mime: String?, subs: MediaItem.SubtitleConfiguration?) = MediaItem.Builder().setUri(uri).apply {
+        mime?.let { setMimeType(it) }
+        subs?.let { setSubtitleConfigurations(listOf(it)) }
+    }.build()
+
+    /**
+     * 0.6.1: new subtitles for the film that plays. The same player goes on from where it is: a paused film stays
+     * paused and the chosen sound track is chosen again (0.5.x built a new player, which lost both). The new file's
+     * track is shown (it carries the default flag), so earlier subtitle choices are dropped.
+     */
+    fun changeFilmSubtitles(uri: String, mime: String?, subs: MediaItem.SubtitleConfiguration?) {
+        val p = player ?: return
+        subtitleChanges++
+        val params = p.trackSelectionParameters
+        audioAgain = if (params.overrides.keys.any { it.type == C.TRACK_TYPE_AUDIO })
+            groups(C.TRACK_TYPE_AUDIO).indexOfFirst { it.isSelected }.takeIf { it >= 0 } else null
+        p.trackSelectionParameters = params.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
+        val keepPlaying = p.playWhenReady
+        p.setMediaItem(filmItem(uri, mime, subs), p.currentPosition)
+        p.prepare()
+        p.playWhenReady = keepPlaying
+        AppLog.i("TV player: new subtitles for the film at ${p.currentPosition / 1000} s (${if (keepPlaying) "playing" else "paused"}" +
+            "${audioAgain?.let { ", sound track $it again" } ?: ""})")
     }
 
     /** After an error: prepare again where it was (a film keeps going when the cache has the bytes again). */
@@ -192,7 +227,11 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
                 if (state == Player.STATE_ENDED) onEnded()
                 onChange()
             }
-            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) { onTracks(); onChange() }
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                // 0.6.1: after new subtitles, the sound track the viewer had chosen (the groups are new objects).
+                audioAgain?.let { i -> if (tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) { audioAgain = null; selectAudio(i) } }
+                onTracks(); onChange()
+            }
         })
     }
 
@@ -231,6 +270,9 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
         AppLog.i("TV player: ${c.kind} ${c.url.take(160)} (headers ${headers.keys.joinToString(",")})")
     }
 
+    /** Whether the film is to play (false: paused by the viewer; tests). */
+    val playWhenReady: Boolean get() = player?.playWhenReady == true
+
     fun play() { player?.play() }
     fun pause() { player?.pause() }
     fun toggle() { player?.let { if (it.isPlaying) it.pause() else it.play() } }
@@ -238,6 +280,7 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
     fun seekBy(s: Double) { player?.let { it.seekTo((it.currentPosition + (s * 1000).toLong()).coerceAtLeast(0)) } }
 
     fun release() {
+        audioAgain = null
         player?.release()
         player = null
         label = null
@@ -245,6 +288,11 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
         view.visibility = View.GONE
     }
 }
+
+/** 0.6.1: a film's buffer (it reads from the TV's own disk; see [TvPlayer.playFilm]). */
+const val FILM_MIN_BUFFER_MS = 10_000
+const val FILM_MAX_BUFFER_MS = 20_000
+const val FILM_BUFFER_BYTES = 32 shl 20
 
 /** 0.5.1: subtitles readable from the sofa: larger, white with an outline on a dark box, the film's own sizes ignored. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)

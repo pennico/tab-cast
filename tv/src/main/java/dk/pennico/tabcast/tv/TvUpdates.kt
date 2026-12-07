@@ -30,6 +30,9 @@ class TvUpdates(context: Context, private val onChange: () -> Unit) {
     @Volatile var state: String = ""; private set
     @Volatile var busy = false; private set
     private var lastCheck = 0L
+    /** 0.6.1: a check runs, and whether someone asked for it (then it says "is up to date" at the end). */
+    @Volatile private var checking = false
+    @Volatile private var asked = false
 
     val needsSetup: Boolean get() = !self.mayInstall()
     fun setupIntent() = self.unknownAppsSettings()
@@ -41,32 +44,38 @@ class TvUpdates(context: Context, private val onChange: () -> Unit) {
     /** Checks the repo now when [force] or when the last check is more than a day old. */
     fun check(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (busy || (!force && (!autoCheck || now - lastCheck < DAY))) return
+        // 0.6.1: "Check for updates" pressed during the daily check: that check answers it (0.6.0 dropped the press).
+        if (busy) { if (force && checking && !asked) { asked = true; set("Looking for an update…") }; return }
+        if (!force && (!autoCheck || now - lastCheck < DAY)) return
         lastCheck = now
         busy = true
-        if (force) set("Looking for an update…")
+        checking = true
+        asked = force
+        // Also for the daily check: the screens grey the button out while it runs.
+        set(if (force) "Looking for an update…" else state)
         Thread({
+            fun done(s: String, avail: Release? = available) { busy = false; checking = false; set(s, avail) }
             try {
-                val jar = File(self.dir, "index-v1.jar")
-                self.download("${RepoIndex.REPO}/index-v1.jar", jar, 4L shl 20)
-                val r = RepoIndex.latest(RepoIndex.verifiedJson(jar), ctx.packageName)
-                jar.delete()
+                val hook = repoForTests
+                val r = if (hook != null) hook() else run {
+                    val jar = File(self.dir, "index-v1.jar")
+                    self.download("${RepoIndex.REPO}/index-v1.jar", jar, 4L shl 20)
+                    RepoIndex.latest(RepoIndex.verifiedJson(jar), ctx.packageName).also { jar.delete() }
+                }
                 val newer = r?.takeIf { it.code > BuildConfig.VERSION_CODE }
                 sp.edit().putLong("checked", now).apply()
                 AppLog.i("update: repo has ${r?.name ?: "nothing"} (${r?.code}); this is ${BuildConfig.VERSION_NAME}")
-                busy = false
-                set(if (newer == null && force) "Tab Cast TV ${BuildConfig.VERSION_NAME} is up to date" else "", newer)
+                done(if (newer == null && asked) "Tab Cast TV ${BuildConfig.VERSION_NAME} is up to date" else "", newer)
             } catch (e: SecurityException) {
                 AppLog.e("update: the repo index doesn't check out", e)
-                busy = false
-                set("The update site's list doesn't check out: no update", null)
+                done("The update site's list doesn't check out: no update", null)
             } catch (e: SelfUpdate.Failed) {
-                busy = false; lastCheck = 0 // no network yet (e.g. just after the TV started): the hourly tick tries again
-                set(if (force) e.plain else state)
+                lastCheck = 0 // no network yet (e.g. just after the TV started): the hourly tick tries again
+                done(if (asked) e.plain else state)
             } catch (e: Exception) {
                 AppLog.e("update: check failed", e)
-                busy = false; lastCheck = 0
-                set(if (force) "Couldn't look for an update, try again" else state)
+                lastCheck = 0
+                done(if (asked) "Couldn't look for an update, try again" else state)
             }
         }, "tv-update-check").start()
     }
@@ -112,5 +121,7 @@ class TvUpdates(context: Context, private val onChange: () -> Unit) {
         const val DAY = 24 * 3600 * 1000L
         /** Tests switch the automatic daily check off (no network from Robolectric). */
         @androidx.annotation.VisibleForTesting var autoCheck = true
+        /** Tests: what the repo has (blocks like the download does), instead of the network. */
+        @androidx.annotation.VisibleForTesting var repoForTests: (() -> Release?)? = null
     }
 }

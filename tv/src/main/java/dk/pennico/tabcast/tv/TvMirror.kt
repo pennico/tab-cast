@@ -25,7 +25,8 @@ import java.util.concurrent.TimeUnit
  * parameter sets in each key frame; they go to the decoder once as codec config ([AnnexB.parameterSets]). The
  * hardware decoder is chosen when there is one, in low-latency mode.
  */
-class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> Unit = { AppLog.i(it) }) {
+class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> Unit = { AppLog.i(it) },
+               private val onFailed: (String) -> Unit = {}) {
     private class Frame(val data: ByteArray, val key: Boolean, val ptsUs: Long)
 
     private val video = LinkedBlockingDeque<Frame>()
@@ -46,6 +47,10 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
     /** 20 ms sound chunks skipped to keep the delay short ([SOUND_TARGET_US]). */
     @Volatile var soundSkipped = 0L; private set
     @Volatile var decoderName: String? = null; private set
+    /** 0.6.1: when the decoder failed lately (see [restartAfterError]). */
+    private val restarts = DecoderRestarts()
+    /** 0.6.1: when we last asked for a key frame while dropping frames that can't start the picture. */
+    private var lastKeyAsk = 0L
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
 
@@ -107,23 +112,38 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
         }
         val codec = try {
             // The hardware decoder when the TV has one for this format (the Chromecast's for H.264/HEVC).
+            if (decoderFailsForTests?.invoke() == true) throw IllegalStateException("no decoder (test)")
             val name = MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format)
             (if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(mime)).also {
                 it.configure(format, s, null, 0)
                 it.start()
             }
-        } catch (e: Exception) { log("mirror: no $codecId decoder ($e)"); return }
+        } catch (e: Exception) {
+            log("mirror: no $codecId decoder ($e)")
+            // 0.6.1: a decoder that can't be made (again) counts as a failure too: retried after a pause, and after
+            // five in 10 s mirroring stops instead of leaving a black screen.
+            if (running && !Thread.currentThread().isInterrupted && surface === s) restartAfterError()
+            return
+        }
         decoderName = codec.name
         log("mirror: decoder ${codec.name} ($codecId) ${width}x$height")
         val info = MediaCodec.BufferInfo()
+        var failed = false
         var waitKey = true
         var configured = !annexB
+        lastKeyAsk = SystemClock.elapsedRealtime()
         onNeedKey()
         try {
             while (running && !Thread.currentThread().isInterrupted) {
                 val f = video.pollFirst(20, TimeUnit.MILLISECONDS)
+                // 0.6.1: still waiting for a key frame: ask again now and then, also when nothing comes (a still screen
+                // sends nothing new, and the first answer may have been lost on the way).
+                if (f == null && waitKey) askKeyAgain()
                 if (f != null) {
-                    if (waitKey && !f.key) { dropped++; continue }
+                    if (waitKey && !f.key) {
+                        // 0.6.1: ask again now and then: the first request (or the key frame) may have been lost.
+                        dropped++; askKeyAgain(); continue
+                    }
                     waitKey = false
                     if (!configured) {
                         // H.264/HEVC: the parameter sets of the first key frame go in once as codec config.
@@ -159,10 +179,36 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
         } catch (e: InterruptedException) {
         } catch (e: Exception) {
             log("mirror: decoder error ($e); asking for a key frame")
+            failed = true
         } finally {
             runCatching { codec.stop() }; runCatching { codec.release() }
         }
-        if (running && !Thread.currentThread().isInterrupted && surface === s) { video.clear(); restartVideo() }
+        if (running && !Thread.currentThread().isInterrupted && surface === s) {
+            video.clear()
+            if (failed) restartAfterError() else restartVideo()
+        }
+    }
+
+    private fun askKeyAgain() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastKeyAsk < KEY_ASK_AGAIN_MS) return
+        lastKeyAsk = now
+        onNeedKey()
+    }
+
+    /**
+     * 0.6.1: a new decoder after an error, after a pause that doubles (0.2, 0.4, 0.8, 1.6 s); the fifth failure within
+     * 10 s stops mirroring ([onFailed], [DecoderRestarts]). 0.5.x restarted at once, in a loop, for as long as it failed.
+     */
+    private fun restartAfterError() {
+        val wait = restarts.failed(SystemClock.elapsedRealtime())
+        if (wait == null) {
+            log("mirror: the decoder failed ${DecoderRestarts.MAX_FAILURES} times in ${DecoderRestarts.WINDOW_MS / 1000} s; stopping")
+            onFailed("the TV's video decoder keeps failing")
+            return
+        }
+        try { Thread.sleep(wait) } catch (_: InterruptedException) { return }
+        if (running && !Thread.currentThread().isInterrupted) restartVideo()
     }
 
     private fun audioLoop() {
@@ -204,7 +250,13 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
         }
     }
 
+    /** Tests: true makes the next decoder fail to start (Robolectric's stand-in always starts). */
+    @androidx.annotation.VisibleForTesting @Volatile var decoderFailsForTests: (() -> Boolean)? = null
+
     companion object {
+        /** 0.6.1: at most this often, a new key-frame request while frames are dropped waiting for one. */
+        const val KEY_ASK_AGAIN_MS = 1000L
+
         /** The most sound waiting in the track (µs) before chunks are skipped: room for a few ms of network jitter. */
         const val SOUND_TARGET_US = 50_000L
 
@@ -234,5 +286,27 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
         videoThread?.interrupt(); audioThread?.interrupt()
         videoThread?.join(1500); audioThread?.join(1500)
         video.clear(); sound.clear()
+    }
+}
+
+/**
+ * 0.6.1: when a failed mirroring decoder is made again. [failed] gives the pause before the next decoder (200 ms after
+ * the first failure in [WINDOW_MS], doubling), or null at [MAX_FAILURES] failures within [WINDOW_MS]: then mirroring
+ * stops instead of making decoders back to back.
+ */
+class DecoderRestarts {
+    private val times = ArrayDeque<Long>()
+
+    fun failed(now: Long): Long? {
+        times.addLast(now)
+        while (times.isNotEmpty() && now - times.first() > WINDOW_MS) times.removeFirst()
+        val n = times.size
+        if (n >= MAX_FAILURES) return null
+        return 200L shl (n - 1)
+    }
+
+    companion object {
+        const val MAX_FAILURES = 5
+        const val WINDOW_MS = 10_000L
     }
 }
