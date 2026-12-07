@@ -89,7 +89,7 @@ object FileCast {
             if (!TvLink.filesSupported) {
                 p.pfd.close()
                 act.dialog("Update Tab Cast TV").setMessage("The TV's Tab Cast TV is too old to play files from the tablet. " +
-                    "Update it in Droid-ify on the TV, then try again.").setPositiveButton("OK") { _, _ -> done(false) }.show()
+                    TvFlow.UPDATE_TV).setPositiveButton("OK") { _, _ -> done(false) }.show()
                 return@withTv
             }
             act.lifecycleScope.launch {
@@ -171,8 +171,8 @@ object FileCast {
      * TV, which shows it from where the film is. Null when it went, else why not.
      */
     fun addSubtitles(ctx: Context, uri: Uri): String? {
-        val sv = current ?: return "No film from this tablet is playing"
         val r = readSubs(ctx, uri) ?: return "That isn't a subtitle file Tab Cast can read (text subtitles: .srt, .vtt, .ass/.ssa, .sub, .sbv, .smi, .ttml; picture subtitles such as VobSub .idx/.sub can't be sent as a file)"
+        val sv = current ?: reopen(ctx).let { (again, why) -> again ?: return why }
         runCatching { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val sp = subsPrefs(ctx)
         sp.edit().putString(sv.id, uri.toString()).apply()
@@ -184,8 +184,33 @@ object FileCast {
         return null
     }
 
-    /** Is a film from this tablet being served (the remote offers "Choose a subtitle file")? */
-    val canAddSubtitles: Boolean get() = current != null
+    /**
+     * Can the remote offer "Choose a subtitle file"? While a film from this tablet is served, and also when the TV plays
+     * the film this tablet sent last but a restarted app doesn't serve it (the TV held all of it, so nothing asked for
+     * it again): the file is then opened again when a subtitle file is chosen.
+     */
+    val canAddSubtitles: Boolean get() = current != null || lastFilmOnTv(TvLink.state.value, TabCastApp.prefs.lastFile) != null
+
+    /** The (uri, id) of the film this tablet sent last ([lastFile] = "uri\nid") when the TV in [st] plays it, else null. */
+    internal fun lastFilmOnTv(st: TvLink.State, lastFile: String?): Pair<String, String>? {
+        if (!st.connected || !st.film) return null
+        val (uri, id) = lastFile?.split('\n')?.takeIf { it.size == 2 } ?: return null
+        return if (st.status[dk.pennico.tabcast.link.Wire.Status.FILE_ID] == id) uri to id else null
+    }
+
+    /** Serves the film the TV plays again (see [canAddSubtitles]): the serving entry, or null and why not. Off the main thread. */
+    private fun reopen(ctx: Context): Pair<Serving?, String> {
+        val again = "Start the film again from the tablet (Cast a file) to add a subtitle file."
+        val (uri, _) = lastFilmOnTv(TvLink.state.value, TabCastApp.prefs.lastFile) ?: return null to "No film from this tablet is playing. $again"
+        val (p, why) = open(ctx, Uri.parse(uri))
+        if (p == null) {
+            AppLog.i("file: can't open the film again for a subtitle file ($why)")
+            return null to "The tablet can't open the film again ($why). $again"
+        }
+        AppLog.i("file: serving \"${p.name}\" again for a subtitle file")
+        start(ctx, p)?.let { return null to "$it. $again" }
+        return (current ?: return null to again) to ""
+    }
 
     /**
      * The TV plays a film from this tablet that this (restarted) app doesn't serve any more: serve the same file again

@@ -15,6 +15,13 @@ import kotlinx.coroutines.launch
 /** Opening pages on Tab Cast TV (the browser on the TV). */
 object TvFlow {
     /**
+     * The next step when the TV's Tab Cast TV is too old for something. From 0.5.1 it updates itself (its start screen);
+     * an older one needs an F-Droid client with its repo, or a cable.
+     */
+    const val UPDATE_TV = "Update Tab Cast TV on the TV (its start screen: Update, or Check for updates; a version " +
+        "older than 0.5.1 updates from its F-Droid repo in an F-Droid client, or by USB), then try again."
+
+    /**
      * Connects to Tab Cast TV on the saved TV (the same IP as its FCast entry), then runs [block]. If it doesn't answer,
      * says how to open it on the TV, with Try again; [cancelled] runs when the user gives up.
      */

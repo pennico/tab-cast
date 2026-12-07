@@ -88,6 +88,9 @@ class TvRemoteActivity : AppCompatActivity() {
     private lateinit var filmHeld: TextView
     private lateinit var soundBtn: View
     private lateinit var subsBtn: View
+    /** The seek bar row and the transport row: hidden while the tablet's screen is mirrored (nothing to seek or pause). */
+    private lateinit var seekRow: View
+    private lateinit var transportRow: View
     private var seeking = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,18 +162,20 @@ class TvRemoteActivity : AppCompatActivity() {
             button("Reload", outlined = true) { TvLink.cmd(Cmd.RELOAD) },
             button("Close page", outlined = true) { TvLink.cmd(Cmd.CLOSE) },
             button("This didn't work", outlined = true) { report() })
+        seekRow = row {
+            addView(pos)
+            addView(seek, weight1())
+            addView(dur)
+        }
+        transportRow = row {
+            gravity = Gravity.CENTER
+            addView(iconButton(R.drawable.ic_replay10, "Back 10 seconds", 56) { seekBy(-10.0) })
+            addView(playBtn)
+            addView(iconButton(R.drawable.ic_forward30, "Forward 30 seconds", 56) { seekBy(30.0) })
+        }
         val controls = column(0) {
-            addView(row {
-                addView(pos)
-                addView(seek, weight1())
-                addView(dur)
-            }, matchWrap())
-            addView(row {
-                gravity = Gravity.CENTER
-                addView(iconButton(R.drawable.ic_replay10, "Back 10 seconds", 56) { seekBy(-10.0) })
-                addView(playBtn)
-                addView(iconButton(R.drawable.ic_forward30, "Forward 30 seconds", 56) { seekBy(30.0) })
-            }, matchWrap())
+            addView(seekRow, matchWrap())
+            addView(transportRow, matchWrap())
             addView(grid(button("Volume −", outlined = true) { TvLink.cmd(Cmd.VOLUME_BY, -1) },
                 button("Volume +", outlined = true) { TvLink.cmd(Cmd.VOLUME_BY, 1) }), matchWrap())
             addView(filmBox, matchWrap())
@@ -278,6 +283,9 @@ class TvRemoteActivity : AppCompatActivity() {
         for (v in listOf(pageGrid, hint)) v.visibility = if (film) View.GONE else View.VISIBLE
         soundBtn.visibility = if (mirror) View.GONE else View.VISIBLE
         subsBtn.visibility = if (mirror) View.GONE else View.VISIBLE
+        // Mirroring has no position and no pause: the TV would pass these to an empty page. Volume and Stop stay.
+        seekRow.visibility = if (mirror) View.GONE else View.VISIBLE
+        transportRow.visibility = if (mirror) View.GONE else View.VISIBLE
         if (mirror) {
             val m = dk.pennico.tabcast.mirror.MirrorService.state.value
             filmHeld.text = "The tablet's screen is on the TV" + (if (m.running && m.fps > 0) " (${m.fps.toInt()} pictures a second)" else "") +
@@ -299,8 +307,10 @@ class TvRemoteActivity : AppCompatActivity() {
             else -> "$tv" + (s.status[Status.VOLUME]?.toDoubleOrNull()?.let { " · volume ${(it * 100).roundToInt()}%" } ?: "") + " · " + when (s.mode) {
                 "idle" -> "waiting"
                 "page" -> if (s.status[Status.LOADING] == "true") "page loading…" else "page"
-                "player" -> if (film) "playing" else "playing full screen" + (s.status[Status.VIDEO]?.let { " · $it" } ?: "")
+                "player" -> if (film) (if (s.playing) "playing" else "paused")
+                    else (if (s.playing) "playing full screen" else "paused, full screen") + (s.status[Status.VIDEO]?.let { " · $it" } ?: "")
                 "inpage" -> "the page's own player, full screen"
+                "mirror" -> "showing the tablet's screen"
                 else -> s.mode
             }
         }
@@ -383,12 +393,13 @@ class TvRemoteActivity : AppCompatActivity() {
         val items = (st[if (sound) Status.A_TRACKS else Status.S_TRACKS] ?: "").split('|').filter { it.isNotBlank() }
         val cur = st[if (sound) Status.A_TRACK else Status.S_TRACK]?.toIntOrNull() ?: -1
         val canPick = !sound && dk.pennico.tabcast.files.FileCast.canAddSubtitles
-        val labels = items.mapIndexed { i, l -> if (i == cur) "$l  ✓" else l } +
+        val labels: List<CharSequence> = items.mapIndexed { i, l -> trackLabel(l, i == cur) } +
             (if (sound) emptyList() else listOf("Off" + if (cur < 0) "  ✓" else "")) +
             (if (canPick) listOf("Choose a subtitle file…") else emptyList())
         dialog(if (sound) "Sound" else "Subtitles").setItems(labels.toTypedArray()) { _, i ->
             when {
-                // 0.5.4: a track the TV marks as unplayable is explained here instead of sent (the TV refuses it too).
+                // A track the TV marks as unplayable is greyed out and explained here instead of sent (the TV refuses
+                // it too). It stays tappable so the explanation, and "Choose a subtitle file", can be reached.
                 i < items.size && CANT_PLAY in items[i] -> cantPlay(sound, canPick)
                 sound -> TvLink.command(Cmd.AUDIO, i)
                 i < items.size -> TvLink.command(Cmd.SUBS, i)
@@ -400,6 +411,7 @@ class TvRemoteActivity : AppCompatActivity() {
     }
 
     private fun cantPlay(sound: Boolean, canPick: Boolean) {
+        dk.pennico.tabcast.AppLog.i("remote: ${if (sound) "sound" else "subtitle"} track the TV can't play chosen; explained, not sent")
         val d = dialog(if (sound) "Sound" else "Subtitles").setMessage(
             if (sound) "The TV can't play this sound track (its format isn't supported there). The film keeps its current sound."
             else "The TV can't show this subtitle track (picture subtitles such as VobSub from a DVD aren't supported there)." +
@@ -476,4 +488,13 @@ class TvRemoteActivity : AppCompatActivity() {
 }
 
 /** 0.5.4: how the TV marks a track it can't play in its lists (TvPlayer.describe on the TV). */
-private const val CANT_PLAY = "can't play here"
+internal const val CANT_PLAY = "can't play here"
+
+/** A track in the Sound…/Subtitles… list: ✓ for the current one; one the TV can't play is greyed out. */
+internal fun trackLabel(label: String, current: Boolean): CharSequence {
+    val t = if (current) "$label  ✓" else label
+    if (CANT_PLAY !in label) return t
+    return android.text.SpannableString(t).apply {
+        setSpan(android.text.style.ForegroundColorSpan(dk.pennico.tabcast.look.Look.IDLE), 0, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+}

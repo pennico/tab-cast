@@ -65,7 +65,7 @@ class MirrorActivity : AppCompatActivity() {
         TvFlow.withTv(this, cancelled = { finish() }) {
             if (!TvLink.mirrorSupported) {
                 dialog("Update Tab Cast TV").setMessage("The TV's Tab Cast TV is too old to show the tablet's screen. " +
-                    "Update it in Droid-ify on the TV, then try again.").setPositiveButton("OK") { _, _ -> finish() }.show()
+                    TvFlow.UPDATE_TV).setPositiveButton("OK") { _, _ -> finish() }.show()
                 return@withTv
             }
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) askConsent()
