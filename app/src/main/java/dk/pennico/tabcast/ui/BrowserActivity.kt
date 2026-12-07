@@ -56,10 +56,15 @@ class BrowserActivity : AppCompatActivity() {
         const val EXTRA_URL = "url"
         const val EXTRA_YTDLP_FAILED = "ytdlp_failed"
         private const val KEY_RENDERER_GONE = "renderer_gone"
+        private const val KEY_RENDERER_CRASHED = "renderer_crashed"
+        private const val KEY_RENDERER_DEATHS = "renderer_deaths"
     }
 
     /** The page's renderer process is gone (see Client.onRenderProcessGone); the WebView must not be used. */
     private var webDead = false
+    /** When the renderer was lost lately (elapsedRealtime, see [RendererGuard]), and whether the last loss was a crash. */
+    private var rendererDeaths = LongArray(0)
+    private var rendererCrashed = false
     /** Per-render secret of the start page's tabcast:// links (no other page can trigger them). */
     private var startToken = ""
     /** Every token issued in this activity: a start page reached with Back still works. */
@@ -114,11 +119,21 @@ class BrowserActivity : AppCompatActivity() {
                 else -> finish()
             }
         }
+        rendererDeaths = savedInstanceState?.getLongArray(KEY_RENDERER_DEATHS) ?: LongArray(0)
         val rendererGone = savedInstanceState?.getBoolean(KEY_RENDERER_GONE) == true
         if (rendererGone) {
-            // Android stopped the page's renderer (low memory); this is a fresh WebView. Reopen the last page.
-            TabCastApp.prefs.lastUrl?.takeIf { Urls.isHttp(it) }?.let { go(it) } ?: home()
-            Toast.makeText(this, "Android closed the page to free memory; it was reopened.", Toast.LENGTH_LONG).show()
+            // The page's renderer is gone; this is a fresh WebView. Reopen the last page, unless that would likely
+            // lose it again (a crash, or the second time within a minute): then the start page and a Reload button.
+            val last = TabCastApp.prefs.lastUrl?.takeIf { Urls.isHttp(it) }
+            val crashed = savedInstanceState!!.getBoolean(KEY_RENDERER_CRASHED)
+            if (last != null && RendererGuard.reopen(rendererDeaths, crashed)) {
+                go(last)
+                Toast.makeText(this, "Android closed the page to free memory; it was reopened.", Toast.LENGTH_LONG).show()
+            } else {
+                home()
+                if (last != null) pageLost(last, crashed)
+                else Toast.makeText(this, "Android closed the page to free memory.", Toast.LENGTH_LONG).show()
+            }
         } else if (savedInstanceState != null) web.restoreState(savedInstanceState)
         else if (!handleIntent(intent)) home()
         if (savedInstanceState == null) CastFlow.offerStopLeftover(this)
@@ -141,7 +156,11 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun handleIntent(i: Intent?): Boolean {
-        val url = i?.getStringExtra(EXTRA_URL) ?: i?.dataString?.takeIf { Urls.isHttp(it) }
+        // Only web addresses, also in the extra: any app can send this intent, and a javascript: or content: address
+        // would run in (or read into) the page shown now.
+        val extra = i?.getStringExtra(EXTRA_URL)
+        if (extra != null && !Urls.isHttp(extra)) AppLog.i("browser: ignored a non-web address from another app (${extra.substringBefore(':').take(20)}:)")
+        val url = extra?.takeIf { Urls.isHttp(it) } ?: i?.dataString?.takeIf { Urls.isHttp(it) }
             ?: i?.getStringExtra(Intent.EXTRA_TEXT)?.let { Urls.firstUrlIn(it) } ?: return false
         go(url)
         i?.getStringExtra(EXTRA_YTDLP_FAILED)?.let {
@@ -152,7 +171,22 @@ class BrowserActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (webDead) outState.putBoolean(KEY_RENDERER_GONE, true) else web.saveState(outState)
+        outState.putLongArray(KEY_RENDERER_DEATHS, rendererDeaths)
+        if (webDead) {
+            outState.putBoolean(KEY_RENDERER_GONE, true)
+            outState.putBoolean(KEY_RENDERER_CRASHED, rendererCrashed)
+        } else web.saveState(outState)
+    }
+
+    /** The page wasn't reopened after its renderer was lost: say why, and let the user try once more. */
+    private fun pageLost(url: String, crashed: Boolean) {
+        val site = Urls.host(url).removePrefix("www.")
+        AppLog.i("page not reopened after its renderer was lost (${if (crashed) "crash" else "twice within a minute"})")
+        dialog("The page closed the browser")
+            .setMessage(if (crashed) "$site stopped working and closed the browser, so it wasn't opened again."
+                else "Android closed $site twice within a minute to free memory, so it wasn't opened again.")
+            .setPositiveButton("Reload") { _, _ -> go(url) }
+            .setNegativeButton("Close", null).show()
     }
 
     override fun onDestroy() {
@@ -161,8 +195,29 @@ class BrowserActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    // A page left open (often an ad-heavy one) shouldn't keep its scripts and timers running in the background,
+    // where a cast's wake lock keeps the CPU up for it.
+    override fun onPause() {
+        if (!webDead) web.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        // Timers are paused for every WebView in the app (there is only this one). Not while a video is full screen,
+        // which the user left playing on purpose.
+        if (!webDead && customView == null) web.pauseTimers()
+        super.onStop()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Always: a browser recreated after a stop starts with the timers its old self paused.
+        if (!webDead) web.resumeTimers()
+    }
+
     override fun onResume() {
         super.onResume()
+        if (!webDead) web.onResume()
         if (resumedOnce && !webDead && web.url == "about:blank" && startToken.isNotEmpty()) home() // fresh recents / TV state
         resumedOnce = true
         refreshSidebar() // TVs added or changed meanwhile
@@ -511,6 +566,8 @@ class BrowserActivity : AppCompatActivity() {
 
     /** Load [url], applying a site rule's user agent first. */
     fun go(url: String) {
+        // Web pages only: loadUrl("javascript:…") runs in the page shown now. The start page has its own way in (home()).
+        if (!Urls.isHttp(url)) { AppLog.i("browser: not a web address, not opened (${url.substringBefore(':').take(20)}:)"); return }
         applyRuleUa(url)
         web.loadUrl(url)
     }
@@ -678,6 +735,18 @@ class BrowserActivity : AppCompatActivity() {
         }.show()
     }
 
+    /** A page's link to another app, after a tap: say which app first (the page can't leave Tab Cast unasked). */
+    private fun askToOpen(i: Intent) {
+        val app = PageLinks.appName(this, i)
+        dialog("Open in $app?").setMessage("The page wants to open $app. Tab Cast stays open behind it.")
+            .setPositiveButton("Open") { _, _ ->
+                try { startActivity(i) } catch (e: Exception) { // none installed, or the app doesn't take links from others
+                    AppLog.i("page link: $app not opened: ${e.javaClass.simpleName}")
+                    Toast.makeText(this, "No app on this tablet opens this link.", Toast.LENGTH_SHORT).show()
+                }
+            }.setNegativeButton("Cancel", null).show()
+    }
+
     private fun exitFullscreen() {
         customView?.let { fullscreen.removeView(it) }
         customView = null
@@ -706,19 +775,12 @@ class BrowserActivity : AppCompatActivity() {
                 if (request.isForMainFrame && applyRuleUa(url)) { view.loadUrl(url); return true }
                 return false
             }
-            if (url.startsWith("intent:")) {
-                try {
-                    val i = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
-                    val fb = i.getStringExtra("browser_fallback_url")
-                    if (fb != null && Urls.isHttp(fb)) { view.loadUrl(fb); return true }
-                    i.addCategory(Intent.CATEGORY_BROWSABLE)
-                    i.component = null
-                    i.selector = null
-                    startActivity(i)
-                } catch (e: Exception) { AppLog.i("intent link not opened: ${e.message}") }
-                return true
+            // intent: and other apps' links: only after a tap in the page itself, never into Tab Cast, and asked first.
+            when (val d = PageLinks.decide(this@BrowserActivity, url, request.isForMainFrame, request.hasGesture())) {
+                is PageLinks.Refuse -> AppLog.i("page link not opened (${url.substringBefore(':').take(20)}:): ${d.why}")
+                is PageLinks.LoadHere -> go(d.url)
+                is PageLinks.Ask -> askToOpen(d.intent)
             }
-            try { startActivity(Intent(Intent.ACTION_VIEW, request.url).addCategory(Intent.CATEGORY_BROWSABLE)) } catch (_: Exception) {}
             return true
         }
 
@@ -752,6 +814,8 @@ class BrowserActivity : AppCompatActivity() {
          */
         override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
             AppLog.i("page renderer gone (${if (detail.didCrash()) "crashed" else "stopped by Android, low memory"}); reopening the browser")
+            rendererDeaths = RendererGuard.record(rendererDeaths, android.os.SystemClock.elapsedRealtime())
+            rendererCrashed = detail.didCrash()
             webDead = true
             (view.parent as? ViewGroup)?.removeView(view)
             try { view.destroy() } catch (_: Throwable) {}
