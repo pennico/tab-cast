@@ -164,6 +164,12 @@ class FileShareActivity : AppCompatActivity() {
         } else i.data
         AppLog.i("share: a file (${i.action}, ${i.type}): ${uri?.scheme}://${uri?.authority}")
         if (uri == null) { info("Cast to TV", "Nothing to cast was shared.").setOnDismissListener { finish() }; return }
+        // Apps share content: links. A file: link would open the file with Tab Cast's own rights, its private files too.
+        if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) {
+            info("Cast to TV", "This file can't be cast from here. Share it from Files or Gallery, or pick it in Tab Cast under Cast › A file.")
+                .setOnDismissListener { finish() }
+            return
+        }
         FileCast.cast(this, uri) { finish() }
     }
 }

@@ -134,6 +134,7 @@ class SettingsActivity : AppCompatActivity() {
                 dialog("Clear?").setMessage("You will be logged out of sites in Tab Cast.")
                     .setPositiveButton("Clear") { _, _ ->
                         CookieManager.getInstance().removeAllCookies(null); WebStorage.getInstance().deleteAllData()
+                        dk.pennico.tabcast.ytdlp.YtDlp.clearCookieFiles(this@SettingsActivity) // yt-dlp's copies of them
                         Toast.makeText(this@SettingsActivity, "Cleared", Toast.LENGTH_SHORT).show()
                     }.setNegativeButton("Cancel", null).show()
             })

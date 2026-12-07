@@ -36,6 +36,7 @@ object YtDlp {
         withContext(Dispatchers.IO) {
             val t = System.currentTimeMillis()
             YoutubeDL.getInstance().init(ctx.applicationContext)
+            clearCookieFiles(ctx) // left by a run the app didn't finish (no run is going on before the first init)
             ready = true
             AppLog.i("yt-dlp ready in ${System.currentTimeMillis() - t} ms, version ${version(ctx)}")
         }
@@ -48,8 +49,12 @@ object YtDlp {
         YoutubeDL.getInstance().version(ctx.applicationContext)?.also { cachedVersion = it }
     } catch (e: Exception) { null }
 
-    /** Netscape cookies.txt with the WebView's cookies for [url]'s host, so logged-in pages work in yt-dlp too. */
-    private fun cookieFile(ctx: Context, url: String): File? {
+    /**
+     * Netscape cookies.txt with the WebView's cookies for [url]'s host, so logged-in pages work in yt-dlp too.
+     * One file per run, deleted when the run ends: two runs at once don't share one, and no copy of the cookies
+     * outlives the run (or "Clear cookies and site data").
+     */
+    internal fun cookieFile(ctx: Context, url: String): File? {
         val ck = try { CookieManager.getInstance().getCookie(url) } catch (e: Exception) { null } ?: return null
         val host = Urls.host(url).ifEmpty { return null }
         val secure = if (url.startsWith("https")) "TRUE" else "FALSE"
@@ -61,7 +66,14 @@ object YtDlp {
             if (i <= 0) continue
             sb.append(".$host\tTRUE\t/\t$secure\t$exp\t${p.substring(0, i)}\t${p.substring(i + 1)}\n")
         }
-        return File(ctx.cacheDir, "ytdlp-cookies.txt").apply { writeText(sb.toString()) }
+        return File.createTempFile(COOKIE_PREFIX, ".txt", ctx.cacheDir).apply { writeText(sb.toString()) }
+    }
+
+    private const val COOKIE_PREFIX = "ytdlp-cookies"
+
+    /** Deletes every cookie copy made for yt-dlp (also the single file older versions kept). */
+    fun clearCookieFiles(ctx: Context) {
+        ctx.cacheDir.listFiles { f -> f.name.startsWith(COOKIE_PREFIX) && f.name.endsWith(".txt") }?.forEach { it.delete() }
     }
 
     class Failed(msg: String, val timedOut: Boolean = false) : Exception(msg) {
@@ -99,6 +111,16 @@ object YtDlp {
     /** [referer]: the page that embeds [url] (embedded players often check it). [label] only goes to the log. */
     suspend fun resolve(ctx: Context, url: String, extraArgs: List<String> = emptyList(), referer: String? = null,
                         onStep: ((String) -> Unit)? = null, label: String? = null, timeoutMs: Long = 120_000): YtDlpPicker.Result {
+        var cookies: File? = null
+        try {
+            return runOnce(ctx, url, extraArgs, referer, onStep, label, timeoutMs) { cookieFile(ctx, url).also { cookies = it } }
+        } finally {
+            cookies?.delete()
+        }
+    }
+
+    private suspend fun runOnce(ctx: Context, url: String, extraArgs: List<String>, referer: String?, onStep: ((String) -> Unit)?,
+                                label: String?, timeoutMs: Long, cookieFile: () -> File?): YtDlpPicker.Result {
         val timeline = YtDlpOutput.Timeline()
         timeline.add("start")
         init(ctx)
@@ -110,7 +132,7 @@ object YtDlp {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
                 addOption("--socket-timeout", 20)
-                cookieFile(ctx, url)?.let { addOption("--cookies", it.absolutePath) }
+                cookieFile()?.let { addOption("--cookies", it.absolutePath) }
                 if (referer != null && Urls.isHttp(referer)) addOption("--referer", referer)
                 if (extraArgs.isNotEmpty()) addCommands(extraArgs)
             }
