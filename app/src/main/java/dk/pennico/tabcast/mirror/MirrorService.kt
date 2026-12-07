@@ -131,8 +131,8 @@ class MirrorService : Service() {
     private val recovery = MirrorRecovery(LEVELS.size)
     private var encoderSince = 0L
     private var framesBefore = 0L
-    /** The TV's error line when mirroring started (a TV may still show an older one from a page or film). */
-    private var tvErrorAtStart: String? = null
+    /** The TV's error line that is an old one (a TV may still show one from a page or film). */
+    private var tvErrorOld = MirrorNotice.TvErrorBaseline(null)
     /** 0.5.4: where the next encoder's evenly spaced timeline starts, so the TV's timestamps never go back. */
     private var nextPtsUs = 0L
 
@@ -333,7 +333,8 @@ class MirrorService : Service() {
         pictures.gapNs = 1_000_000_000L / e.fps - 3_000_000L
         bitrate = LEVELS[recovery.level].bitrate
         frames.reset()
-        tvWantsKey = false
+        requests.keyFrameSent()
+        h.removeCallbacks(tvAskLater)
         h.removeCallbacks(heldReplay)
         if (e.w != boxW || e.h != boxH) {
             boxW = e.w; boxH = e.h
@@ -374,7 +375,7 @@ class MirrorService : Service() {
         if (tier != MirrorEncoder.TIERS[0] || !requests.setParameters || prefs.mirrorRefeed)
             AppLog.i("mirror: test options: settings from \"$tier\", setting changes ${if (requests.setParameters) "on" else "off"}, " +
                 "re-feed of a still picture ${if (prefs.mirrorRefeed) "on" else "off"}")
-        tvErrorAtStart = TvLink.state.value.status[Wire.Status.ERROR]
+        tvErrorOld = MirrorNotice.TvErrorBaseline(TvLink.state.value.status[Wire.Status.ERROR])
         firstEncoder(p)
     }
 
@@ -410,7 +411,7 @@ class MirrorService : Service() {
     /** An encoded frame: on to the TV ([MirrorFrames]); after a drop on the Wi-Fi the next ones wait for a key frame. */
     private fun send(data: ByteArray, key: Boolean, ptsUs: Long) {
         val lost = frames.encoded(data, key, ptsUs)
-        if (key && !frames.needKey) { tvWantsKey = false; h.removeCallbacks(tvAskLater) }
+        if (key && !frames.needKey) { requests.keyFrameSent(); h.removeCallbacks(tvAskLater) }
         if (lost) {
             askKeyFrame()
             // The screen may go still now: then no key frame comes, and the held frames (the last change) would stay here.
@@ -429,6 +430,7 @@ class MirrorService : Service() {
             when (requests.heldFrames(SystemClock.elapsedRealtime(), lastImageAt, frames.needKey, frames.canReplay)) {
                 EncoderRequests.Answer.REPLAY -> if (frames.replay()) {
                     AppLog.i("mirror: frames held after a drop on the Wi-Fi, and the screen is still: sending the ${frames.kept} since the last key frame")
+                    h.removeCallbacks(tvAskLater) // a TV ask waiting for its turn is answered by this replay too
                     h.removeCallbacks(replayStep); replayStep.run()
                 }
                 EncoderRequests.Answer.LATER -> h.postDelayed(this, requests.laterMs)
@@ -447,12 +449,10 @@ class MirrorService : Service() {
         if (inMs == 0L) enc?.requestKeyFrame() else if (inMs > 0) h.postDelayed(askKeyLater, inMs)
     }
 
-    private val askKeyLater = Runnable { if (!stopping && (frames.needKey || tvWantsKey)) askKeyFrame() }
+    private val askKeyLater = Runnable { if (!stopping && (frames.needKey || requests.tvWaiting)) askKeyFrame() }
 
-    /** The TV asked for a key frame and none has reached it yet (a deferred ask is still made for it). */
-    private var tvWantsKey = false
-    /** A TV ask that came too soon to answer, answered now. */
-    private val tvAskLater = Runnable { if (!stopping && tvWantsKey) keyframeWanted() }
+    /** A TV ask that came too soon to answer, answered now (unless a key frame or a replay answered it meanwhile). */
+    private val tvAskLater = Runnable { if (!stopping && requests.tvWaiting) keyframeWanted() }
 
     /**
      * The TV needs a key frame (0.6.1 TVs ask again about once a second while they wait): every ask is answered, at
@@ -461,12 +461,10 @@ class MirrorService : Service() {
      */
     private fun keyframeWanted() {
         if (stopping || enc == null) return // a new encoder starts with a key frame anyway
-        tvWantsKey = true
         h.removeCallbacks(tvAskLater)
         when (requests.tvAsks(SystemClock.elapsedRealtime(), lastImageAt, frames.canReplay, frames.replayBusy)) {
             EncoderRequests.Answer.REPLAY -> if (frames.replay()) {
                 AppLog.i("mirror: the TV asked for a key frame: sending the ${frames.kept} frames since the last one again")
-                tvWantsKey = false
                 h.removeCallbacks(replayStep); replayStep.run()
             }
             EncoderRequests.Answer.KEY_FRAME -> askKeyFrame()
@@ -494,12 +492,13 @@ class MirrorService : Service() {
         private fun check() {
             val t = TvLink.state.value
             if (!TvLink.connected) { finish("the TV link dropped", tell = MirrorNotice.LINK_LOST); return }
+            tvErrorOld.seen(t.mode, t.status[Wire.Status.ERROR])
             // The TV left the mirror view (Back / Stop on the TV or the web remote).
             notTvMirror = if (SystemClock.elapsedRealtime() - startedAt > 4000 && t.mode != "mirror") notTvMirror + 1 else 0
             // Someone at the TV did it, or the TV stopped it and says why (Tab Cast TV behind another app, its decoder
             // failed): the tablet is told, the TV isn't (it shows what they chose, or its own message).
             if (notTvMirror >= 3) {
-                val tell = MirrorNotice.tvStopText(t.status[Wire.Status.ERROR], tvErrorAtStart)
+                val tell = tvErrorOld.stopText(t.status[Wire.Status.ERROR])
                 finish("the TV stopped showing it ($tell)", tell = tell, tellTv = false); return
             }
             val fps = (frames.sent - lastSent).toDouble()

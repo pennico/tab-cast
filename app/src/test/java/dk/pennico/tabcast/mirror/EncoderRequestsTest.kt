@@ -3,7 +3,9 @@ package dk.pennico.tabcast.mirror
 
 import dk.pennico.tabcast.mirror.EncoderRequests.Answer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** When the sender changes the running encoder's settings and how it answers the TV's key-frame asks. */
@@ -37,6 +39,25 @@ class EncoderRequestsTest {
         assertEquals(Answer.REPLAY, r.tvAsks(11_300, 0, canReplay = true, replayBusy = false))
         // On a moving screen the encoder's key frame doesn't wait for the replay.
         assertEquals(Answer.KEY_FRAME, r.tvAsks(12_300, 12_250, canReplay = false, replayBusy = true))
+    }
+
+    /**
+     * An ask waiting for its turn when a replay for held frames starts (or a key frame goes) is answered by it: it
+     * isn't put again as a second replay behind the first.
+     */
+    @Test fun aReplayForHeldFramesAnswersAWaitingAsk() {
+        val r = EncoderRequests()
+        assertEquals(Answer.REPLAY, r.tvAsks(10_000, 0, canReplay = true))
+        assertFalse("the replay answered it", r.tvWaiting)
+        assertEquals(Answer.LATER, r.tvAsks(10_500, 0, canReplay = true))
+        assertTrue("owed, put again later", r.tvWaiting)
+        assertEquals(Answer.REPLAY, r.heldFrames(10_600, 0, needKey = true, canReplay = true))
+        assertFalse("the held frames' replay answered the waiting ask", r.tvWaiting)
+        assertEquals(Answer.LATER, r.heldFrames(10_700, 0, needKey = true, canReplay = false))
+        assertEquals(Answer.KEY_FRAME, r.tvAsks(12_000, 11_990, canReplay = false))
+        assertTrue(r.tvWaiting)
+        r.keyFrameSent()
+        assertFalse(r.tvWaiting)
     }
 
     @Test fun aMovingScreenGetsAKeyFrameFromTheEncoder() {

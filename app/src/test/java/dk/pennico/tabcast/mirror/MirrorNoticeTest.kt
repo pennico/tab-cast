@@ -47,4 +47,24 @@ class MirrorNoticeTest {
         assertEquals(MirrorNotice.TV_LEFT, MirrorNotice.tvStopText("  ", null))
         assertEquals(MirrorNotice.TV_LEFT, MirrorNotice.tvStopText("TV player: error 4", "TV player: error 4"))
     }
+
+    /**
+     * The same reason a second time (Tab Cast TV still behind another app on the next try): a TV that cleared its
+     * error line when the mirrored picture started gives it as new, so it is shown. A TV that kept the old line through
+     * the mirror view still has it treated as old.
+     */
+    @Test fun theSameReasonAgainIsShownWhenTheTvClearedItMeanwhile() {
+        val why = "Tab Cast TV isn't open on the TV: open it there, then cast again"
+        val again = MirrorNotice.TvErrorBaseline(why)
+        again.seen("idle", why) // not yet in the mirror view: the line at the start stays the old one
+        again.seen("mirror", null)
+        again.seen("idle", why)
+        assertEquals("The TV says: $why", again.stopText(why))
+        val kept = MirrorNotice.TvErrorBaseline("TV player: error 4")
+        kept.seen("mirror", "TV player: error 4")
+        assertEquals(MirrorNotice.TV_LEFT, kept.stopText("TV player: error 4"))
+        assertEquals("a new reason after an old one", "The TV says: Mirroring stopped: no decoder", kept.stopText("Mirroring stopped: no decoder"))
+        // The mirror view never seen (the TV left at once): the line at the start is the old one.
+        assertEquals(MirrorNotice.TV_LEFT, MirrorNotice.TvErrorBaseline(why).stopText(why))
+    }
 }

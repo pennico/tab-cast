@@ -37,15 +37,26 @@ class EncoderRequests(val setParameters: Boolean = true, private val answerGapMs
     var laterMs = 0L; private set
 
     /**
+     * The TV asked for a key frame and nothing that answers it has gone yet (a later ask is still owed). A replay
+     * answers it, also one started for held frames ([heldFrames]): the TV asking again on its own then gets the
+     * next answer, not a second replay behind the first for an ask the first one already answered.
+     */
+    var tvWaiting = false; private set
+
+    /** A key frame went to the TV (or a new encoder starts with one): no ask is owed any more. */
+    fun keyFrameSent() { tvWaiting = false }
+
+    /**
      * The TV asks for a key frame at [nowMs]; the screen last made a picture at [lastPictureMs]. [replayBusy]: an
      * earlier replay is still being sent (a new one would pile up behind it).
      */
     fun tvAsks(nowMs: Long, lastPictureMs: Long, canReplay: Boolean, replayBusy: Boolean = false): Answer {
+        tvWaiting = true
         if (nowMs - lastAnswer < answerGapMs) { laterMs = lastAnswer + answerGapMs - nowMs; return Answer.LATER }
         val still = nowMs - lastPictureMs >= stillMs
         if ((still || !setParameters) && replayBusy) { laterMs = stillMs; return Answer.LATER }
         lastAnswer = nowMs
-        if ((still || !setParameters) && canReplay) return Answer.REPLAY
+        if ((still || !setParameters) && canReplay) { tvWaiting = false; return Answer.REPLAY }
         return if (setParameters) Answer.KEY_FRAME else Answer.WAIT
     }
 
@@ -57,7 +68,8 @@ class EncoderRequests(val setParameters: Boolean = true, private val answerGapMs
     fun heldFrames(nowMs: Long, lastPictureMs: Long, needKey: Boolean, canReplay: Boolean): Answer {
         if (!needKey) return Answer.WAIT
         laterMs = stillMs
-        return if (nowMs - lastPictureMs >= stillMs && canReplay) Answer.REPLAY else Answer.LATER
+        if (nowMs - lastPictureMs >= stillMs && canReplay) { tvWaiting = false; return Answer.REPLAY }
+        return Answer.LATER
     }
 
     /**

@@ -29,6 +29,27 @@ object MirrorNotice {
         return if (errNow == errAtStart) TV_LEFT else TV_SAYS + e
     }
 
+    /**
+     * Which TV error line is an old one, for [tvStopText]. It starts as the line the TV showed when mirroring was asked
+     * for, and is taken again from the TV's first status in the mirror view: a TV that clears its error line when the
+     * mirrored picture starts then gives the same reason again as a new one (Tab Cast TV still behind another app on
+     * the second try), and a TV that keeps an older line (from a page or film) still has it treated as old.
+     */
+    class TvErrorBaseline(atStart: String?) {
+        var old: String? = atStart; private set
+        private var mirrorSeen = false
+
+        /** The TV's status now: its [mode] and its [error] line. */
+        fun seen(mode: String?, error: String?) {
+            if (mirrorSeen || mode != "mirror") return
+            mirrorSeen = true
+            old = error
+        }
+
+        /** What to tell the user when the TV left the mirrored picture with [errNow] as its error line. */
+        fun stopText(errNow: String?) = tvStopText(errNow, old)
+    }
+
     /** The first line: [started] = the picture was already going to the TV. */
     fun title(started: Boolean) = if (started) "Mirroring stopped" else "Mirror screen couldn't start"
 
