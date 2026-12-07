@@ -176,20 +176,36 @@ object YtDlp {
         return r
     }
 
-    /** Returns a short status for the Settings screen. */
+    private val updateLock = Mutex()
+
+    /**
+     * Updates yt-dlp from its GitHub releases (stable or nightly), checked first: see [YtDlpUpdate]. A release that
+     * doesn't check out leaves the yt-dlp in use as it is. Returns a short status for the Settings screen.
+     */
     suspend fun update(ctx: Context, nightly: Boolean): String {
         init(ctx)
-        return withContext(Dispatchers.IO) {
-            val ch = if (nightly) YoutubeDL.UpdateChannel.NIGHTLY else YoutubeDL.UpdateChannel.STABLE
-            val st = YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, ch)
-            cachedVersion = null
-            TabCastApp.prefs.ytdlpLastUpdate = System.currentTimeMillis()
-            val v = version(ctx)
-            AppLog.i("yt-dlp update ($ch): $st, now $v")
-            when (st) {
-                YoutubeDL.UpdateStatus.DONE -> "Updated to $v"
-                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Up to date ($v)"
-                else -> "$st ($v)"
+        return updateLock.withLock {
+            withContext(Dispatchers.IO) {
+                val app = ctx.applicationContext
+                val ch = if (nightly) YoutubeDL.UpdateChannel.NIGHTLY else YoutubeDL.UpdateChannel.STABLE
+                val chName = if (nightly) "nightly" else "stable"
+                // The folder youtubedl-android runs yt-dlp from, and the version keys its own updater kept.
+                val dir = File(app.noBackupFilesDir, "youtubedl-android/${YoutubeDL.ytdlpDirName}")
+                val libPrefs = app.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
+                val res = YtDlpUpdate(ch.apiUrl, dir).run(libPrefs.getString("dlpVersion", null))
+                if (res is YtDlpUpdate.Outcome.Installed)
+                    libPrefs.edit().putString("dlpVersion", res.tag).putString("dlpVersionName", res.name).apply()
+                cachedVersion = null
+                TabCastApp.prefs.ytdlpLastUpdate = System.currentTimeMillis()
+                val v = version(ctx)
+                when (res) {
+                    is YtDlpUpdate.Outcome.Installed -> { AppLog.i("yt-dlp update ($chName): checked and installed ${res.tag}"); "Updated to $v" }
+                    is YtDlpUpdate.Outcome.UpToDate -> { AppLog.i("yt-dlp update ($chName): up to date, $v"); "Up to date ($v)" }
+                    is YtDlpUpdate.Outcome.Refused -> {
+                        AppLog.i("yt-dlp update ($chName) not installed: ${res.why}; keeping $v")
+                        "Not updated: ${res.why}. The yt-dlp in use stays${v?.let { " ($it)" } ?: ""}."
+                    }
+                }
             }
         }
     }
