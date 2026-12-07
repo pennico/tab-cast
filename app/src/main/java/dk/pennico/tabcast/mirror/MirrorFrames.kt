@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dk.pennico.tabcast.mirror
 
+import dk.pennico.tabcast.link.Wire
+
 /**
  * The encoded frames on their way to the TV. Pure (the link is three functions), so it is unit-tested.
  *
@@ -13,11 +15,15 @@ package dk.pennico.tabcast.mirror
  * but the last few frames of it, the key frame first, so the TV never got its picture back. It goes a few frames per
  * [step] so the TV's short picture queue isn't overrun, and frames the encoder makes meanwhile join its end, so the
  * order never changes. It starts only when no live frame waits on the link ([backlog]): those would arrive after it.
+ * Nor while an earlier replay is still on its way ([written]: the bytes the link has sent so far): on a slow Wi-Fi the
+ * TV asks again before the first replay has reached it, and every ask would add a whole copy behind it in the queue
+ * that never drops (sound and commands wait behind it too).
  */
 class MirrorFrames(
     private val live: (ByteArray, Boolean, Long) -> Boolean,
     private val sure: (ByteArray, Boolean, Long) -> Boolean,
     private val backlog: () -> Int,
+    private val written: (() -> Long)? = null,
     private val keepMax: Int = 90,
     private val perStep: Int = 3,
 ) {
@@ -62,12 +68,18 @@ class MirrorFrames(
         return false
     }
 
-    /** A replay can start now (or is going). */
-    val canReplay: Boolean get() = replaying || (gop.isNotEmpty() && backlog() == 0)
+    /** The link's byte count once the last replay has been sent ([owedFrom]: where it stood then; a new link starts lower). */
+    private var owedFrom = 0L
+    private var owedUntil = 0L
+
+    /** A replay is still being queued, or its frames still wait on the link: a new one would only pile up behind it. */
+    val replayBusy: Boolean get() = replaying || written?.invoke()?.let { it in owedFrom until owedUntil } == true
+
+    /** A new replay can start now: frames are kept, no live frame waits on the link, no replay is on its way. */
+    val canReplay: Boolean get() = gop.isNotEmpty() && backlog() == 0 && !replayBusy
 
     /** Starts sending the kept frames again (call [step] until it says false). False when it can't (see [canReplay]). */
     fun replay(): Boolean {
-        if (replaying) return true
         if (!canReplay) return false
         next = 0; needKey = false
         return true
@@ -78,7 +90,12 @@ class MirrorFrames(
         repeat(perStep) {
             if (next < 0 || next >= gop.size) { next = -1; return false }
             val f = gop[next++]
+            val w = written?.invoke()
             if (!sure(f.data, f.key, f.ptsUs)) { next = -1; needKey = true; return false }
+            if (w != null) {
+                if (w !in owedFrom until owedUntil) { owedFrom = w; owedUntil = w }
+                owedUntil += f.data.size + Wire.HEADER
+            }
             sent++; sentBytes += f.data.size
         }
         if (next >= gop.size) next = -1

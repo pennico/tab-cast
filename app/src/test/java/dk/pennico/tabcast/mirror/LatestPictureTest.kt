@@ -20,8 +20,10 @@ class LatestPictureTest {
         val l = pictures()
         assertEquals(-1L, l.arrived("a", 0, encoder))
         assertEquals(listOf("a"), queued)
-        assertEquals(listOf("a"), closed)
+        assertTrue("kept until a newer one is taken", closed.isEmpty())
         assertFalse(l.waiting)
+        l.arrived("b", 30 * ms, encoder)
+        assertEquals(listOf("a"), closed)
     }
 
     /** 60 Hz screen: the second picture comes 16 ms after the first; it waits for its slot instead of being lost. */
@@ -42,7 +44,7 @@ class LatestPictureTest {
         l.arrived("a", 0, encoder)
         l.arrived("b", 10 * ms, encoder)
         l.arrived("c", 20 * ms, encoder)
-        assertEquals(listOf("a", "b"), closed) // b never went: c replaced it
+        assertEquals(listOf("b"), closed) // b never went: c replaced it (a, taken, is kept as the last one)
         l.retry(27 * ms, encoder)
         assertEquals(listOf("a", "c"), queued)
     }
@@ -87,6 +89,37 @@ class LatestPictureTest {
         assertEquals(listOf("a", "a", "a"), queued)
         l.arrived("b", 500 * ms, encoder)
         assertEquals(listOf("a"), closed) // the older last one is closed when a new one is taken
+    }
+
+    /**
+     * The encoder is lost on the picture it just took (the last change before a still screen: a switch toggled): the
+     * next encoder gets that picture, else the TV keeps the state before the change.
+     */
+    @Test fun thePictureALostEncoderTookGoesToTheNextOne() {
+        val l = pictures()
+        l.arrived("a", 0, encoder)
+        l.arrived("switch on", 40 * ms, encoder)
+        assertEquals(listOf("a", "switch on"), queued)
+        // The encoder fails on it; a new one is ready.
+        assertTrue(l.resend())
+        assertFalse("not closed before the new encoder had it", "switch on" in closed)
+        assertEquals(-1L, l.retry(41 * ms, encoder)) // no frame slot to wait for with a new encoder
+        assertEquals(listOf("a", "switch on", "switch on"), queued)
+        assertFalse(l.waiting)
+    }
+
+    /** A newer picture waiting for the new encoder goes instead of the old one. */
+    @Test fun aWaitingPictureWinsOverTheLastOneTaken() {
+        val l = pictures()
+        l.arrived("a", 0, encoder)
+        busy = true
+        l.arrived("b", 40 * ms, encoder)
+        busy = false
+        assertTrue(l.resend())
+        l.retry(41 * ms, encoder)
+        assertEquals(listOf("a", "b"), queued)
+        assertFalse(l.waiting)
+        assertEquals(listOf("a"), closed)
     }
 
     @Test fun noRefeedWithoutTheOption() {

@@ -16,6 +16,18 @@ object MirrorNotice {
     const val TV_LEFT = "The TV left the mirrored picture"
     const val PIPELINE = "Something went wrong while mirroring"
     const val SERVICE_ENDED = "Android closed the mirroring"
+    const val NO_ENCODER = "This tablet has no VP8 video encoder Tab Cast can use"
+    /** The start of a stop the TV explained itself (its STATUS error). */
+    const val TV_SAYS = "The TV says: "
+
+    /**
+     * Why the TV left the mirrored picture: its own words ([errNow], STATUS error) when it gave a new reason since
+     * mirroring started ([errAtStart]: an older error a TV may still show from a page or film), else [TV_LEFT].
+     */
+    fun tvStopText(errNow: String?, errAtStart: String?): String {
+        val e = errNow?.trim()?.trimEnd('.')?.takeIf { it.isNotBlank() } ?: return TV_LEFT
+        return if (errNow == errAtStart) TV_LEFT else TV_SAYS + e
+    }
 
     /** The first line: [started] = the picture was already going to the TV. */
     fun title(started: Boolean) = if (started) "Mirroring stopped" else "Mirror screen couldn't start"
@@ -29,6 +41,7 @@ object MirrorNotice {
         text == MirrorService.BUSY -> "Close the app that plays video, then try Mirror screen again."
         text == LINK_LOST -> "Check that the TV is on and shows Tab Cast TV, then try Mirror screen again."
         text == TV_LEFT -> "Tap Mirror screen again to show the tablet on the TV."
+        text.startsWith(TV_SAYS) -> "Open Tab Cast TV on the TV, then tap Mirror screen again."
         !started -> "Tap Mirror screen again and choose Start when Android asks; Tab Cast's log has the details."
         else -> "Try Mirror screen again; Tab Cast's log has the details."
     }

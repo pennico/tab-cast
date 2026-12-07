@@ -12,13 +12,15 @@ package dk.pennico.tabcast.mirror
  * 0.5.4: the TV asks again about once a second while it waits for a key frame. Every ask gets an answer, at most one
  * per [answerGapMs] (so a burst of asks doesn't become a burst of key frames): on a still screen (no new picture for
  * [stillMs]) the frames since the last key frame go again ([Answer.REPLAY]), as the encoder makes nothing without a
- * new picture; on a moving screen the encoder is asked for a key frame ([Answer.KEY_FRAME]).
+ * new picture; on a moving screen the encoder is asked for a key frame ([Answer.KEY_FRAME]). An ask that comes too
+ * soon, or while an earlier replay is still on its way, is answered later ([Answer.LATER], in [laterMs]), not dropped:
+ * a TV whose picture queue ran over asks only once.
  */
 class EncoderRequests(val setParameters: Boolean = true, private val answerGapMs: Long = 900,
                       private val keyGapMs: Long = 900, private val stillMs: Long = 300, private val halveAfterDrops: Int = 10) {
     enum class Answer {
-        /** Answered a moment ago. */
-        NONE,
+        /** Answered a moment ago, or a replay is still on its way: ask again in [laterMs]. */
+        LATER,
         /** Send the frames since the last key frame again. */
         REPLAY,
         /** Ask the encoder for a key frame. */
@@ -31,13 +33,31 @@ class EncoderRequests(val setParameters: Boolean = true, private val answerGapMs
     private var lastKey = Long.MIN_VALUE / 2
     private var halved = false
 
-    /** The TV asks for a key frame at [nowMs]; the screen last made a picture at [lastPictureMs]. */
-    fun tvAsks(nowMs: Long, lastPictureMs: Long, canReplay: Boolean): Answer {
-        if (nowMs - lastAnswer < answerGapMs) return Answer.NONE
-        lastAnswer = nowMs
+    /** After [Answer.LATER]: when to put the ask again. */
+    var laterMs = 0L; private set
+
+    /**
+     * The TV asks for a key frame at [nowMs]; the screen last made a picture at [lastPictureMs]. [replayBusy]: an
+     * earlier replay is still being sent (a new one would pile up behind it).
+     */
+    fun tvAsks(nowMs: Long, lastPictureMs: Long, canReplay: Boolean, replayBusy: Boolean = false): Answer {
+        if (nowMs - lastAnswer < answerGapMs) { laterMs = lastAnswer + answerGapMs - nowMs; return Answer.LATER }
         val still = nowMs - lastPictureMs >= stillMs
+        if ((still || !setParameters) && replayBusy) { laterMs = stillMs; return Answer.LATER }
+        lastAnswer = nowMs
         if ((still || !setParameters) && canReplay) return Answer.REPLAY
         return if (setParameters) Answer.KEY_FRAME else Answer.WAIT
+    }
+
+    /**
+     * Frames are held after a drop on the Wi-Fi ([needKey]); the TV doesn't know it missed them, so it won't ask. Once
+     * the screen is still (no key frame comes without a new picture) they go with a replay ([Answer.REPLAY]); until
+     * then look again in [laterMs] ([Answer.LATER]); nothing held any more: [Answer.WAIT] (stop looking).
+     */
+    fun heldFrames(nowMs: Long, lastPictureMs: Long, needKey: Boolean, canReplay: Boolean): Answer {
+        if (!needKey) return Answer.WAIT
+        laterMs = stillMs
+        return if (nowMs - lastPictureMs >= stillMs && canReplay) Answer.REPLAY else Answer.LATER
     }
 
     /**

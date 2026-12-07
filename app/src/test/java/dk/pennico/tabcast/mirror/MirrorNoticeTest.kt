@@ -30,4 +30,21 @@ class MirrorNoticeTest {
             assertEquals("Try Mirror screen again; Tab Cast's log has the details.", MirrorNotice.nextStep(t, true))
         assertEquals("Mirroring stopped", MirrorNotice.title(true))
     }
+
+    /** The TV stopped mirroring and said why (Tab Cast TV behind another app): its words, and the step that helps. */
+    @Test fun aStopTheTvExplainedShowsTheTvsWords() {
+        val why = "Tab Cast TV isn't open on the TV: open it there, then cast again"
+        val t = MirrorNotice.tvStopText(why, errAtStart = null)
+        assertEquals("The TV says: $why", t)
+        assertEquals("Mirroring stopped. The TV says: $why. Open Tab Cast TV on the TV, then tap Mirror screen again.",
+            MirrorNotice.toast(t, started = true))
+        assertEquals("no doubled full stop", "The TV says: Mirroring stopped: no decoder", MirrorNotice.tvStopText("Mirroring stopped: no decoder.", null))
+    }
+
+    /** No reason, or only an older one the TV still shows from a page or film: the TV left the picture. */
+    @Test fun anOldOrMissingTvErrorIsNotTheReason() {
+        assertEquals(MirrorNotice.TV_LEFT, MirrorNotice.tvStopText(null, null))
+        assertEquals(MirrorNotice.TV_LEFT, MirrorNotice.tvStopText("  ", null))
+        assertEquals(MirrorNotice.TV_LEFT, MirrorNotice.tvStopText("TV player: error 4", "TV player: error 4"))
+    }
 }

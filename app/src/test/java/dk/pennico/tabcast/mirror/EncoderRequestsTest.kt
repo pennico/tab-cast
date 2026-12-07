@@ -14,12 +14,29 @@ class EncoderRequestsTest {
         for (t in listOf(10_000L, 11_000L, 12_000L, 13_000L)) assertEquals(Answer.REPLAY, r.tvAsks(t, 0, canReplay = true))
     }
 
-    @Test fun asksCloserThanASecondAreAnsweredOnce() {
+    /** Asks closer than a second are answered once per gap, the later ones when it ends: none is lost. */
+    @Test fun asksCloserThanASecondAreAnsweredWhenTheGapEnds() {
         val r = EncoderRequests()
         assertEquals(Answer.REPLAY, r.tvAsks(10_000, 0, true))
-        assertEquals(Answer.NONE, r.tvAsks(10_100, 0, true))
-        assertEquals(Answer.NONE, r.tvAsks(10_800, 0, true))
+        assertEquals(Answer.LATER, r.tvAsks(10_100, 0, true))
+        assertEquals(800L, r.laterMs)
+        assertEquals(Answer.LATER, r.tvAsks(10_800, 0, true))
+        assertEquals(100L, r.laterMs)
         assertEquals(Answer.REPLAY, r.tvAsks(10_950, 0, true))
+    }
+
+    /**
+     * A replay still on its way (a slow Wi-Fi, or the TV's queue ran over during it): the ask is put again shortly,
+     * not answered with a second copy behind the first, and not dropped either.
+     */
+    @Test fun anAskDuringAReplayIsAnsweredOnceItHasGone() {
+        val r = EncoderRequests()
+        assertEquals(Answer.REPLAY, r.tvAsks(10_000, 0, canReplay = true))
+        assertEquals(Answer.LATER, r.tvAsks(11_000, 0, canReplay = false, replayBusy = true))
+        assertEquals(300L, r.laterMs)
+        assertEquals(Answer.REPLAY, r.tvAsks(11_300, 0, canReplay = true, replayBusy = false))
+        // On a moving screen the encoder's key frame doesn't wait for the replay.
+        assertEquals(Answer.KEY_FRAME, r.tvAsks(12_300, 12_250, canReplay = false, replayBusy = true))
     }
 
     @Test fun aMovingScreenGetsAKeyFrameFromTheEncoder() {
@@ -39,6 +56,22 @@ class EncoderRequestsTest {
         assertEquals(Answer.WAIT, r.tvAsks(11_000, 10_990, canReplay = false))
         assertEquals(-1L, r.keyFrameIn(20_000))
         assertNull(r.lowerBitrate(50, 3_000_000))
+    }
+
+    /**
+     * Frames held after a drop on the Wi-Fi when the screen goes still: the TV doesn't know it missed them and won't
+     * ask, the encoder makes no key frame without a new picture. They go with a replay; while the screen moves, look
+     * again shortly; once a key frame came, stop looking.
+     */
+    @Test fun framesHeldOnAStillScreenGoWithAReplay() {
+        val r = EncoderRequests()
+        assertEquals(Answer.LATER, r.heldFrames(10_000, 9_900, needKey = true, canReplay = true))
+        assertEquals(300L, r.laterMs)
+        assertEquals(Answer.REPLAY, r.heldFrames(10_300, 9_900, needKey = true, canReplay = true))
+        assertEquals("live frames still wait on the link", Answer.LATER, r.heldFrames(10_300, 9_900, needKey = true, canReplay = false))
+        assertEquals(Answer.WAIT, r.heldFrames(10_600, 9_900, needKey = false, canReplay = true))
+        // Also with setting changes off (no key frame is ever asked for).
+        assertEquals(Answer.REPLAY, EncoderRequests(setParameters = false).heldFrames(10_300, 9_900, needKey = true, canReplay = true))
     }
 
     @Test fun keyFramesAreAskedForAtMostAboutOnceASecond() {

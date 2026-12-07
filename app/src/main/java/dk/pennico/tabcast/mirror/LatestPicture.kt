@@ -12,8 +12,11 @@ package dk.pennico.tabcast.mirror
  * again at the next frame slot ([arrived] / [retry] say when), when the encoder frees an input buffer, or when a new
  * encoder is ready.
  *
- * [keepLast] (a mirroring test option): the last picture the encoder took is kept too, so [refeed] can give it to the
- * encoder again on a still screen (a few times a second), for a steady stream of input.
+ * The last picture the encoder took is kept too, until a newer one is taken. The encoder can be lost on the very
+ * picture that was the last change (it fails on its first input after a still screen): [resend] gives that picture to
+ * the next encoder, else the TV would keep the state before the change until the screen changes again.
+ * [keepLast] (a mirroring test option): [refeed] also gives it to the encoder again on a still screen (a few times a
+ * second), for a steady stream of input.
  */
 class LatestPicture<P : Any>(gapNs: Long, private val keepLast: Boolean = false, private val drop: (P) -> Unit) {
     /** What the encoder did with a picture offered to it. */
@@ -63,12 +66,26 @@ class LatestPicture<P : Any>(gapNs: Long, private val keepLast: Boolean = false,
      * did.
      */
     fun refeed(nowNs: Long, afterNs: Long, offer: (P) -> Offer): Boolean {
+        if (!keepLast) return false
         val p = last ?: return false
         if (pending != null) return false
         val since = lastQueuedNs?.let { nowNs - it } ?: return false
         if (since < afterNs) return false
         if (offer(p) != Offer.QUEUED) return false
         lastQueuedNs = nowNs
+        return true
+    }
+
+    /**
+     * A new encoder is ready: the last picture taken goes to it again unless a newer one waits (the lost encoder may not
+     * have encoded it). True when a picture waits for [retry] now.
+     */
+    fun resend(): Boolean {
+        if (pending != null) return true
+        val l = last ?: return false
+        last = null
+        pending = l
+        lastQueuedNs = null // a new encoder: no frame slot to wait for
         return true
     }
 
@@ -80,7 +97,6 @@ class LatestPicture<P : Any>(gapNs: Long, private val keepLast: Boolean = false,
 
     private fun taken(p: P, nowNs: Long) {
         lastQueuedNs = nowNs
-        if (!keepLast) { drop(p); return }
         last?.takeIf { it !== p }?.let(drop)
         last = p
     }

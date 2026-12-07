@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dk.pennico.tabcast.mirror
 
+import dk.pennico.tabcast.link.Wire
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,9 +23,11 @@ class MirrorFramesTest {
             latest.addLast(name); return fine
         }
         fun sure(name: String): Boolean { control.addLast(name); return true }
+        /** Bytes written (every test frame is 10 bytes plus the link's header). */
+        var written = 0L
         /** The link's writer sends what waits: the queue that drops nothing first. */
         fun write(n: Int = Int.MAX_VALUE) {
-            repeat(n) { wire += (control.removeFirstOrNull() ?: latest.removeFirstOrNull() ?: return) }
+            repeat(n) { wire += (control.removeFirstOrNull() ?: latest.removeFirstOrNull() ?: return); written += 10 + Wire.HEADER }
         }
     }
 
@@ -32,7 +35,7 @@ class MirrorFramesTest {
     private val names = HashMap<Int, String>()
     private fun data(name: String) = ByteArray(10).also { names[System.identityHashCode(it)] = name }
     private fun name(d: ByteArray) = names.getValue(System.identityHashCode(d))
-    private val frames = MirrorFrames({ d, _, _ -> link.live(name(d)) }, { d, _, _ -> link.sure(name(d)) }, { link.latest.size })
+    private val frames = MirrorFrames({ d, _, _ -> link.live(name(d)) }, { d, _, _ -> link.sure(name(d)) }, { link.latest.size }, { link.written })
 
     /** [write]: the link keeps up (its writer sends at once); false: the Wi-Fi is behind. */
     private fun encode(name: String, key: Boolean = false, write: Boolean = true) =
@@ -128,5 +131,49 @@ class MirrorFramesTest {
         encode("x") // not a key frame: held back
         link.write()
         assertEquals(listOf("k", "d1"), link.wire)
+    }
+
+    /**
+     * A slow Wi-Fi: the TV asks again before the replay has reached it. No second copy is queued behind the first (the
+     * queue that never drops would grow without end); once it has gone, a replay can start again.
+     */
+    @Test fun aReplayStillOnItsWayIsNotQueuedAgain() {
+        encode("k", key = true); for (i in 1..8) encode("d$i")
+        link.wire.clear()
+        assertTrue(frames.replay())
+        while (frames.step()) {}
+        assertFalse(frames.replaying)
+        assertTrue("its frames still wait on the link", frames.replayBusy)
+        assertFalse(frames.canReplay)
+        assertFalse(frames.replay())
+        link.write(5)
+        assertFalse("half of it has gone", frames.canReplay)
+        link.write()
+        assertFalse(frames.replayBusy)
+        assertTrue(frames.replay())
+        while (frames.step()) {}
+        link.write()
+        assertEquals(listOf("k") + (1..8).map { "d$it" } + listOf("k") + (1..8).map { "d$it" }, link.wire)
+    }
+
+    /**
+     * A drop on the Wi-Fi at the end of a scroll, then a still screen: the held frames (the scroll's last position) go
+     * out with a replay from the key frame; the TV never asks, as it doesn't know it missed anything.
+     */
+    @Test fun framesHeldAfterADropGoWithAReplay() {
+        encode("k", key = true); encode("d1")
+        for (i in 2..7) encode("d$i", write = false)
+        assertTrue("dropped", encode("d8", write = false))
+        assertFalse(encode("d9 (the last position)", write = false))
+        link.write()
+        assertTrue(frames.needKey)
+        link.wire.clear()
+        assertTrue(frames.replay())
+        while (frames.step()) {}
+        link.write()
+        assertEquals(listOf("k") + (1..8).map { "d$it" } + "d9 (the last position)", link.wire)
+        assertFalse(frames.needKey)
+        encode("d10")
+        assertEquals("live again", "d10", link.wire.last())
     }
 }

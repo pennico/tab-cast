@@ -70,14 +70,33 @@ class MirrorRecoveryTest {
     /** A tablet without a hardware VP8 encoder: the software level is used from the start. */
     @Test fun atTheStartALevelWithNoEncoderIsSkipped() {
         val r = MirrorRecovery(2)
-        assertEquals(1, r.unavailable())
+        assertEquals(1, r.absent())
+        assertEquals(-1, r.absent())
+    }
+
+    /**
+     * The hardware encoder exists but another app holds the video chip at the start: it is tried again, and mirroring
+     * stops (busy) rather than falling back to software, which may never produce a frame.
+     */
+    @Test fun aBusyHardwareEncoderAtTheStartIsRetriedNotReplacedBySoftware() {
+        val r = MirrorRecovery(2)
+        assertEquals(0, r.unavailable())
+        assertEquals(0, r.unavailable())
         assertEquals(-1, r.unavailable())
+        assertEquals(0, r.level)
+    }
+
+    @Test fun aBusyHardwareEncoderThatFreesUpIsUsed() {
+        val r = MirrorRecovery(2)
+        assertEquals(0, r.unavailable())
+        r.made()
+        assertEquals(0, r.level)
     }
 
     /** That software level, once it has produced frames, is kept like the hardware one. */
     @Test fun aSoftwareOnlyTabletKeepsItsLevel() {
         val r = MirrorRecovery(2)
-        assertEquals(1, r.unavailable()); r.made()
+        assertEquals(1, r.absent()); r.made()
         assertEquals(1, r.lost(1_000, 15))
         assertEquals(1, r.lost(2_000, 15))
         assertEquals(1, r.lost(3_000, 15))

@@ -77,7 +77,7 @@ object TvLink {
     /** Tab Cast TV's port (tests point it at a fake TV). */
     @androidx.annotation.VisibleForTesting var port = Wire.PORT
     /** The clock for how long the TV has been unreachable (tests set a fake one). */
-    @androidx.annotation.VisibleForTesting var clock: () -> Long = System::currentTimeMillis
+    @androidx.annotation.VisibleForTesting var clock: () -> Long = android.os.SystemClock::elapsedRealtime
 
     @Volatile private var peer: Peer? = null
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -99,11 +99,19 @@ object TvLink {
         idleCloser?.cancel(); idleCloser = null
         val cur = peer
         if (cur != null && !cur.closed && _state.value.host == host) return@withContext if (paired) null else NEEDS_PAIRING
+        // Only the newest connect may set the state: an older one that fails (or succeeds) later must not mark a link
+        // that works now as down (the remote would say "Not connected", a cast would be ended as unreachable).
+        val gen = connectGen.incrementAndGet()
         cur?.close()
         _state.update { it.copy(connecting = true, host = host, tvName = tvName, error = null) }
         try {
             val p = LinkClient.connect(host, port, mapOf("name" to "${Build.MANUFACTURER} ${Build.MODEL}",
                 "app" to "Tab Cast ${BuildConfig.VERSION_NAME}", "token" to tokenStore?.invoke()))
+            if (gen != connectGen.get()) {
+                AppLog.i("TV link: a newer connection was asked for meanwhile; closing this one to $host")
+                p.close()
+                return@withContext "a newer connection was asked for"
+            }
             paired = p.hello["paired"] != "false" // a 0.2 TV doesn't say: it needs no pairing
             p.onMessage = { m -> onMessage(m) }
             p.onClosed = { e ->
@@ -123,9 +131,12 @@ object TvLink {
             AppLog.i("TV link: ${p.hello["app"]} on ${p.hello["name"]} ($host)")
             pinger?.cancel()
             pinger = io.launch { while (isActive) { delay(2000); if (peer !== p || !p.ping()) break } }
+            // Closed again if nothing uses it (a PIN or capture question cancelled, a TV too old for what was asked).
+            closeWhenIdle(connectGraceMs)
             if (paired) { sendSites(); flushPending(); null } else { AppLog.i("TV link: Tab Cast TV wants this tablet paired (PIN on the TV)"); NEEDS_PAIRING }
         } catch (e: Exception) {
-            _state.update { it.copy(connected = false, connecting = false, refused = isRefused(e), error = e.message ?: e.javaClass.simpleName) }
+            if (gen == connectGen.get())
+                _state.update { it.copy(connected = false, connecting = false, refused = isRefused(e), error = e.message ?: e.javaClass.simpleName) }
             AppLog.i("TV link: no Tab Cast TV at $host:$port (${e.message})")
             e.message ?: e.javaClass.simpleName
         }
@@ -226,6 +237,9 @@ object TvLink {
     /** 20 ms of sound (PCM); on a slow link the oldest waiting ones go (at most ~0.5 s queued). */
     fun mirrorAudio(data: ByteArray, ptsUs: Long): Boolean = peer?.sendLatest(Wire.AUDIO, data, 0, ptsUs, keep = 25) ?: false
 
+    /** Bytes the link has sent so far (a new link starts again at 0): when a replay's frames have left the tablet. */
+    val mirrorWritten: Long get() = peer?.bytesOut?.get() ?: 0L
+
     /** Video frames waiting to be sent (the Wi-Fi is behind when this grows). */
     val mirrorBacklog: Int get() = peer?.pending(Wire.VIDEO) ?: 0
 
@@ -246,6 +260,7 @@ object TvLink {
     fun previewOff() = send(Wire.PREVIEW_OFF)
 
     fun disconnect() {
+        connectGen.incrementAndGet() // a connect still on its way must not open the link again
         endSession("disconnect")
         idleCloser?.cancel(); idleCloser = null
         peer?.let { it.send(Wire.BYE); io.launch { delay(300); it.close() } }
@@ -306,13 +321,20 @@ object TvLink {
         closeWhenIdle()
     }
 
-    private fun closeWhenIdle() {
+    /**
+     * A connection nobody went on to use (no session, no remote, no mirroring) is closed after [connectGraceMs]: long
+     * enough for a PIN or Android's capture question.
+     */
+    @androidx.annotation.VisibleForTesting var connectGraceMs = 5 * 60_000L
+    private val connectGen = java.util.concurrent.atomic.AtomicInteger()
+
+    private fun closeWhenIdle(afterMs: Long = idleCloseMs) {
         if (session || users.isNotEmpty() || peer == null) return
         idleCloser?.cancel()
         idleCloser = io.launch {
-            delay(idleCloseMs)
+            delay(afterMs)
             if (session || users.isNotEmpty() || peer == null) return@launch
-            AppLog.i("TV link: unused for ${idleCloseMs / 1000} s (no page open on the TV, no remote, no mirroring); closing it")
+            AppLog.i("TV link: unused for ${afterMs / 1000} s (no page open on the TV, no remote, no mirroring); closing it")
             disconnect()
         }
     }

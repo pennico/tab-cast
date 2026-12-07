@@ -13,9 +13,11 @@ package dk.pennico.tabcast.mirror
  * already produced frames in this session, and only after [giveUpLosses] losses within [windowMs]; with no such
  * level it stops.
  *
- * At the start (before [made]) a level where no encoder can be made is skipped, so a tablet without a hardware VP8
- * encoder uses the software one. After the start, an encoder that can't be made again is retried at the same level
- * up to [retriesWhenUnavailable] times in a row before mirroring gives up in the same way.
+ * At the start (before [made]) a level this tablet has no encoder for is skipped ([absent]), so a tablet without a
+ * hardware VP8 encoder uses the software one. An encoder that exists but can't be made now (another app holds the video
+ * chip) is retried at the same level up to [retriesWhenUnavailable] times in a row ([unavailable]); at the start
+ * mirroring then stops (the chip is busy: software would be the wrong answer, it may never produce a frame), later it
+ * gives up in the same way as after losses.
  */
 class MirrorRecovery(
     private val levels: Int,
@@ -54,19 +56,22 @@ class MirrorRecovery(
         else -> 2_000L
     }
 
+    /** At the start: this tablet has no encoder of the current level at all. The level to try next, or -1. */
+    fun absent(): Int {
+        if (started) return stepDown()
+        level++
+        return if (level < levels) level else -1
+    }
+
     /**
-     * No encoder could be made at the current level: the level to try next (while mirroring runs, the same one again
-     * after [retryDelayMs]), or -1.
+     * The current level's encoder exists but couldn't be made: the level to try next (the same one again after
+     * [retryDelayMs]), or -1.
      */
     fun unavailable(): Int {
-        if (!started) {
-            level++
-            return if (level < levels) level else -1
-        }
         unavailableInARow++
         if (unavailableInARow < retriesWhenUnavailable) return level
         unavailableInARow = 0
-        return stepDown()
+        return if (started) stepDown() else -1
     }
 
     /** The next level down that has produced frames in this session, or -1 (stop). */
