@@ -46,6 +46,17 @@ class CastService : Service() {
     companion object {
         private const val CH = "casting"
         private const val ID = 7
+        /** The line left behind when a cast was ended because the TV couldn't be reached. */
+        private const val ID_ENDED = 8
+        /**
+         * Hold a Wi-Fi lock while casting. Android 14 documents WIFI_MODE_FULL_HIGH_PERF as having no effect; once
+         * `dumpsys wifi` on the tablet shows that it changes nothing with the screen off, set this to false.
+         */
+        const val USE_WIFI_LOCK = true
+        @Suppress("DEPRECATION")
+        private const val WIFI_MODE = WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        /** The clock for how long the TV has been unreachable (tests set a fake one). */
+        @androidx.annotation.VisibleForTesting var clock: () -> Long = System::currentTimeMillis
         const val A_TOGGLE = "dk.pennico.tabcast.TOGGLE"
         const val A_BACK = "dk.pennico.tabcast.BACK"
         const val A_FWD = "dk.pennico.tabcast.FWD"
@@ -103,6 +114,8 @@ class CastService : Service() {
     private var wifi: WifiManager.WifiLock? = null
     @Volatile private var cur: View = View(false, false, "Tab Cast", "TV", Play.IDLE, 0.0, 0.0, 1.0, true, null, null, false)
     private var endJob: Job? = null
+    /** How long the TV has been unreachable during this cast (locks off after 10 min, the cast ends hours later). */
+    private val away = TvAway { clock() }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -149,8 +162,11 @@ class CastService : Service() {
         session.setPlaybackToRemote(volume)
         startInForeground(build(cur))
         wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TabCast:cast")
-        @Suppress("DEPRECATION")
-        wifi = getSystemService(WifiManager::class.java)?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "TabCast:cast")
+        if (USE_WIFI_LOCK) wifi = getSystemService(WifiManager::class.java)?.createWifiLock(WIFI_MODE, "TabCast:cast")
+        // For the device check: on Android 14 this mode is documented to do nothing (dumpsys wifi shows whether it does).
+        AppLog.i("cast service: Wi-Fi lock ${if (wifi != null) "high-performance mode" else "not used"} on Android " +
+            "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})" +
+            if (wifi != null && Build.VERSION.SDK_INT >= 34) "; documented as having no effect from Android 14" else "")
         holdLocks(true, "cast started")
         scope.launch {
             var shown = ""
@@ -158,9 +174,8 @@ class CastService : Service() {
                 if (stopping) return@collect
                 cur = v
                 update(v)
-                // 0.4.0: once the whole film is on the TV the tablet isn't needed: let it sleep (locks off).
-                val t = TvLink.state.value
-                holdLocks(!(v.tv && t.film && t.complete), if (t.film && t.complete) "the whole film is on the TV" else "the TV needs the tablet")
+                syncLocks(v, null)
+                checkAway(v)
                 // The position changes every second; redraw the notification only when what it shows changes.
                 val key = "${v.tv}|${v.title}|${v.device}|${v.playback}|${v.relayed}|${v.error}|${v.note}|${v.active}"
                 if (key != shown) {
@@ -170,6 +185,8 @@ class CastService : Service() {
                 watchEnd(v)
             }
         }
+        // Nothing changes while the TV stays away (the link retries every few minutes): look at the clock anyway.
+        scope.launch { while (true) { delay(30_000); if (!stopping) checkAway(cur) } }
         AppLog.i("cast service started (${src()}; media session + notification on)")
     }
 
@@ -194,6 +211,49 @@ class CastService : Service() {
         }
     }
 
+    /**
+     * The locks as [v] needs them. 0.4.0: once the whole film is on the TV the tablet isn't needed: let it sleep.
+     * Nor while the TV has been unreachable for a while: they come back when it answers.
+     */
+    private fun syncLocks(v: View, why: String?) {
+        val t = TvLink.state.value
+        val done = v.tv && t.film && t.complete
+        holdLocks(!done && !away.locksOff, why ?: if (done) "the whole film is on the TV" else "the TV needs the tablet")
+    }
+
+    /** The TV can't be reached during a cast: locks off after 10 min, the cast ended after 2 h (refused) or 6 h. */
+    private fun checkAway(v: View) {
+        val c = CastManager.state.value
+        val t = TvLink.state.value
+        val unreachable = if (v.tv) TvLink.session && !t.connected else c.active && c.conn != Conn.CONNECTED
+        when (away.check(unreachable, refused = v.tv && t.refused)) {
+            TvAway.Step.NONE -> {}
+            TvAway.Step.LOCKS_OFF -> syncLocks(v, "the TV has been unreachable for ${TvAway.span(away.awayMs())}")
+            TvAway.Step.LOCKS_ON -> syncLocks(v, "the TV answers again")
+            TvAway.Step.END -> endUnreachable(v, v.tv && t.refused)
+        }
+    }
+
+    private fun endUnreachable(v: View, refused: Boolean) {
+        val span = TvAway.span(away.awayMs())
+        AppLog.i("cast service: the TV was unreachable for $span (${if (refused) "connection refused: Tab Cast TV isn't running" else "no answer"}); ending the cast")
+        stopping = true
+        if (v.tv) {
+            TvLink.endSession("the TV was unreachable for $span")
+            dk.pennico.tabcast.files.FileCast.stop("the TV was unreachable")
+        } else if (CastManager.state.value.active) CastManager.stop()
+        away.reset()
+        try {
+            getSystemService(NotificationManager::class.java).notify(ID_ENDED, NotificationCompat.Builder(this, CH)
+                .setSmallIcon(R.drawable.ic_cast)
+                .setContentTitle("Cast stopped: \"${v.title}\"")
+                .setContentText("The TV couldn't be reached for $span. Cast it again when the TV is on.")
+                .setAutoCancel(true)
+                .build())
+        } catch (e: Exception) { AppLog.e("ended notification", e) }
+        stopForegroundNow(); stopSelf()
+    }
+
     private var locksHeld = false
 
     @SuppressLint("WakelockTimeout")
@@ -203,7 +263,8 @@ class CastService : Service() {
         try {
             if (on) { wake?.acquire(); wifi?.acquire() } else { wake?.takeIf { it.isHeld }?.release(); wifi?.takeIf { it.isHeld }?.release() }
         } catch (e: Exception) { AppLog.e("locks", e) }
-        AppLog.i("cast service: wake + Wi-Fi lock ${if (on) "on" else "off"} ($why)")
+        AppLog.i("cast service: wake + Wi-Fi lock ${if (on) "on" else "off"} ($why)" +
+            if (on) "; Wi-Fi lock held: ${wifi?.isHeld ?: "no lock"}" else "")
     }
 
     private fun startInForeground(n: Notification) {

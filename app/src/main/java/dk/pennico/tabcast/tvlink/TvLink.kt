@@ -29,10 +29,13 @@ import kotlinx.coroutines.withTimeoutOrNull
  * it, a preview picture of its page.
  *
  * 0.3.3: while a page is open on the TV ([session]) the link is kept up: when it drops it is
- * reconnected (backoff 1 s … 15 s), and playback commands ([command]) are never a silent no-op: they carry an id,
+ * reconnected (backoff 1 s … 15 s; after 10 min down, every few minutes), and playback commands ([command]) are never a silent no-op: they carry an id,
  * the TV answers ACK; one sent on a dead link or not acknowledged within 4 s waits in [pending], the link is
  * reconnected and it is sent again (up to 30 s old). Commands sent this way are idempotent (play, pause, absolute
  * seek and volume), so sending one twice does no harm.
+ *
+ * Outside a session the link is closed a minute after the last user (the TV remote, mirroring) let it go, so an idle
+ * tablet and TV don't exchange STATUS and PING every second for hours.
  */
 object TvLink {
     data class State(
@@ -50,6 +53,8 @@ object TvLink {
         val reconnecting: Boolean = false,
         /** Commands waiting for the link to come back. */
         val pending: Int = 0,
+        /** The last connect was refused: nothing listens on the TV's port (Tab Cast TV isn't running). */
+        val refused: Boolean = false,
     ) {
         val mode get() = status[Wire.Status.MODE] ?: "idle"
         val playing get() = status[Wire.Status.PLAYING] == "true"
@@ -71,6 +76,8 @@ object TvLink {
 
     /** Tab Cast TV's port (tests point it at a fake TV). */
     @androidx.annotation.VisibleForTesting var port = Wire.PORT
+    /** The clock for how long the TV has been unreachable (tests set a fake one). */
+    @androidx.annotation.VisibleForTesting var clock: () -> Long = System::currentTimeMillis
 
     @Volatile private var peer: Peer? = null
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -88,6 +95,8 @@ object TvLink {
      * [NEEDS_PAIRING] when the TV shows a PIN for this tablet, else why not.
      */
     suspend fun connect(host: String, tvName: String): String? = withContext(Dispatchers.IO) {
+        // Someone wants the link now (a remote, a film, mirroring on its way): an earlier idle close mustn't cut it.
+        idleCloser?.cancel(); idleCloser = null
         val cur = peer
         if (cur != null && !cur.closed && _state.value.host == host) return@withContext if (paired) null else NEEDS_PAIRING
         cur?.close()
@@ -108,14 +117,15 @@ object TvLink {
             }
             peer = p
             acks = p.hello["acks"] == "1"
-            _state.update { it.copy(connected = true, connecting = false, reconnecting = false, tvName = p.hello["name"] ?: tvName, screen = p.hello["screen"]) }
+            _state.update { it.copy(connected = true, connecting = false, reconnecting = false, refused = false,
+                tvName = p.hello["name"] ?: tvName, screen = p.hello["screen"]) }
             p.start()
             AppLog.i("TV link: ${p.hello["app"]} on ${p.hello["name"]} ($host)")
             pinger?.cancel()
             pinger = io.launch { while (isActive) { delay(2000); if (peer !== p || !p.ping()) break } }
             if (paired) { sendSites(); flushPending(); null } else { AppLog.i("TV link: Tab Cast TV wants this tablet paired (PIN on the TV)"); NEEDS_PAIRING }
         } catch (e: Exception) {
-            _state.update { it.copy(connected = false, connecting = false, error = e.message ?: e.javaClass.simpleName) }
+            _state.update { it.copy(connected = false, connecting = false, refused = isRefused(e), error = e.message ?: e.javaClass.simpleName) }
             AppLog.i("TV link: no Tab Cast TV at $host:$port (${e.message})")
             e.message ?: e.javaClass.simpleName
         }
@@ -237,6 +247,7 @@ object TvLink {
 
     fun disconnect() {
         endSession("disconnect")
+        idleCloser?.cancel(); idleCloser = null
         peer?.let { it.send(Wire.BYE); io.launch { delay(300); it.close() } }
         peer = null
         _preview.value = null
@@ -264,15 +275,60 @@ object TvLink {
         if (session) AppLog.i("TV session end ($why)")
         session = false
         reconnector?.cancel(); reconnector = null
+        downSince = 0
         synchronized(pending) { pending.clear() }
         _state.update { it.copy(reconnecting = false, pending = 0) }
+        closeWhenIdle()
     }
 
-    /** The link is down during a session: reconnect now (if not already trying). */
-    private fun reconnectSoon() {
-        if (reconnector?.isActive == true) return
+    // ----------------------------------------------------------------------- who needs the link outside a session
+
+    private val users = java.util.Collections.synchronizedSet(HashSet<String>())
+    @Volatile private var idleCloser: Job? = null
+    /** How long an unused link stays open after its last user (the next remote or mirror reconnects anyway). */
+    @androidx.annotation.VisibleForTesting var idleCloseMs = 60_000L
+
+    /** [who] (the TV remote, mirroring) shows or sends something over the link: it stays open meanwhile. */
+    fun use(who: String) {
+        users += who
+        idleCloser?.cancel(); idleCloser = null
+        val st = _state.value
+        val host = st.host
+        if (peer == null && host != null && !st.connecting && !session) {
+            AppLog.i("TV link: $who needs it again; reconnecting")
+            io.launch { connect(host, st.tvName ?: "TV") }
+        }
+    }
+
+    /** [who] is done with the link: without a session and other users it closes a minute later. */
+    fun release(who: String) {
+        users -= who
+        closeWhenIdle()
+    }
+
+    private fun closeWhenIdle() {
+        if (session || users.isNotEmpty() || peer == null) return
+        idleCloser?.cancel()
+        idleCloser = io.launch {
+            delay(idleCloseMs)
+            if (session || users.isNotEmpty() || peer == null) return@launch
+            AppLog.i("TV link: unused for ${idleCloseMs / 1000} s (no page open on the TV, no remote, no mirroring); closing it")
+            disconnect()
+        }
+    }
+
+    /** When the link went down during this session (0 = up), for the reconnect back-off. */
+    @Volatile private var downSince = 0L
+
+    /** The link is down during a session: reconnect now (if not already trying). [now]: a command waits, retry at once. */
+    private fun reconnectSoon(now: Boolean = false) {
+        if (reconnector?.isActive == true) {
+            if (!now || !slowRetry) return
+            reconnector?.cancel() // waiting minutes for the next try: a command shouldn't wait that long
+        }
         val host = _state.value.host ?: return
         val name = _state.value.tvName ?: "TV"
+        if (downSince == 0L) downSince = clock()
         _state.update { it.copy(reconnecting = true) }
         reconnector = io.launch {
             var wait = 1000L
@@ -286,13 +342,43 @@ object TvLink {
                     _state.update { it.copy(error = "Pair the tablet again (Open on TV)") }
                     endSession("needs pairing"); break
                 }
-                if (tries == 1 || tries % 10 == 0) AppLog.i("TV link: reconnect try $tries failed ($r); next in ${wait / 1000} s")
+                val down = clock() - downSince
+                slowRetry = down >= SLOW_AFTER_MS
+                if (slowRetry) wait = wait.coerceIn(SLOW_MIN_MS, SLOW_MAX_MS)
+                if (tries == 1 || tries % 10 == 0) AppLog.i("TV link: reconnect try $tries failed ($r); down ${down / 1000} s; next in ${wait / 1000} s")
                 _state.update { it.copy(reconnecting = true) }
                 delay(wait)
-                wait = (wait * 2).coerceAtMost(15_000)
+                wait = nextWait(wait, down)
             }
+            slowRetry = false
+            if (connected) downSince = 0
             _state.update { it.copy(reconnecting = false) }
         }
+    }
+
+    @Volatile private var slowRetry = false
+
+    /**
+     * The wait before the next reconnect try: doubling from 1 s up to 15 s, and after [SLOW_AFTER_MS] down up to
+     * [SLOW_MAX_MS], so a TV that is off for hours costs a try every few minutes, not four a minute.
+     */
+    fun nextWait(prev: Long, downMs: Long): Long =
+        if (downMs < SLOW_AFTER_MS) (prev * 2).coerceAtMost(FAST_MAX_MS) else (prev * 2).coerceIn(SLOW_MIN_MS, SLOW_MAX_MS)
+
+    private const val FAST_MAX_MS = 15_000L
+    const val SLOW_AFTER_MS = 10 * 60_000L
+    private const val SLOW_MIN_MS = 60_000L
+    private const val SLOW_MAX_MS = 5 * 60_000L
+
+    /** Connection refused: the TV is on the network but nothing listens on Tab Cast TV's port. */
+    fun isRefused(e: Throwable): Boolean {
+        var t: Throwable? = e
+        while (t != null) {
+            if (t is java.net.ConnectException && t.message.orEmpty().contains("refused", ignoreCase = true)) return true
+            if (t.message.orEmpty().contains("ECONNREFUSED")) return true
+            t = t.cause
+        }
+        return false
     }
 
     /**
@@ -312,7 +398,7 @@ object TvLink {
         _state.update { it.copy(pending = pendingCount()) }
         if (!sendPending(p)) {
             AppLog.i("TV command $c${v?.let { "=$it" } ?: ""} #${p.id}: link down, waiting for reconnect")
-            if (_state.value.host != null) { if (!session) startSession("command"); reconnectSoon() }
+            if (_state.value.host != null) { if (!session) startSession("command"); reconnectSoon(now = true) }
         }
     }
 

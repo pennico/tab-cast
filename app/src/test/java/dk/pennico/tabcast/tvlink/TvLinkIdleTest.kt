@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dk.pennico.tabcast.tvlink
+
+import dk.pennico.tabcast.link.LinkServer
+import dk.pennico.tabcast.link.Peer
+import dk.pennico.tabcast.link.Wire.Cmd
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * The TV link outside a session closes a while after its last user (no STATUS/PING every second for hours), and
+ * during a session a TV that stays away is retried every few minutes after the first 10, not four times a minute.
+ * A fake Tab Cast TV that goes away (its port closed, or a port that drops every connection).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class TvLinkIdleTest {
+    private var tv: LinkServer? = null
+    private var dropper: ServerSocket? = null
+    @Volatile private var tablet: Peer? = null
+
+    private fun startTv(port: Int = 0): LinkServer =
+        LinkServer(port, "fake-tv", helloAck = { mapOf("name" to "Test TV", "acks" to 1) }) { p -> tablet = p }
+            .also { it.start(); tv = it }
+
+    private fun waitFor(ms: Long = 5000, cond: () -> Boolean): Boolean {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) { if (cond()) return true; Thread.sleep(20) }
+        return cond()
+    }
+
+    private fun connect() {
+        TvLink.port = tv!!.localPort
+        assertNull(runBlocking { TvLink.connect("127.0.0.1", "Test TV") })
+    }
+
+    /**
+     * In place of the TV: a port that takes every connection and closes it at once (counted). The tablet is pointed
+     * at it (a port of its own: rebinding the TV's port can fail while its old connections close).
+     */
+    private fun dropEveryConnection(): AtomicInteger {
+        val n = AtomicInteger()
+        val s = ServerSocket().apply { bind(InetSocketAddress(0)) }
+        dropper = s
+        TvLink.port = s.localPort
+        Thread {
+            while (!s.isClosed) { val c = try { s.accept() } catch (e: Exception) { break }; n.incrementAndGet(); c.close() }
+        }.apply { isDaemon = true }.start()
+        return n
+    }
+
+    @After fun stop() {
+        TvLink.disconnect()
+        TvLink.idleCloseMs = 60_000L
+        TvLink.clock = System::currentTimeMillis
+        tv?.stop()
+        dropper?.close()
+    }
+
+    @Test fun unusedLinkClosesAfterItsLastUser() {
+        TvLink.idleCloseMs = 300
+        startTv(); connect()
+        TvLink.use("remote")
+        Thread.sleep(800)
+        assertTrue("open while the remote shows it", TvLink.connected)
+        TvLink.release("remote")
+        assertTrue("closed after the last user let it go", waitFor { !TvLink.connected })
+        assertTrue("the TV sees the link end", waitFor { tablet?.closed == true })
+        // The remote opened again: the link comes back by itself.
+        TvLink.use("remote")
+        assertTrue("reconnected on demand", waitFor { TvLink.connected })
+        TvLink.release("remote")
+    }
+
+    @Test fun aSessionKeepsTheLinkOpenUntilItEnds() {
+        TvLink.idleCloseMs = 300
+        startTv(); connect()
+        TvLink.startSession("test")
+        TvLink.use("remote"); TvLink.release("remote")
+        Thread.sleep(800)
+        assertTrue("open during the session", TvLink.connected)
+        TvLink.endSession("test")
+        assertTrue("closed after the session ended", waitFor { !TvLink.connected })
+    }
+
+    @Test fun aClosedTvPortIsSeenAsRefused() {
+        val t = startTv(); connect()
+        TvLink.startSession("test")
+        assertFalse(TvLink.state.value.refused)
+        t.stop() // Tab Cast TV closed: the TV is there, nothing listens on the port
+        assertTrue("the reconnect sees the refusal (${TvLink.state.value})", waitFor { TvLink.state.value.refused })
+        assertTrue(TvLink.isRefused(java.net.ConnectException("failed to connect: ECONNREFUSED (Connection refused)")))
+        assertFalse(TvLink.isRefused(java.net.SocketTimeoutException("connect timed out")))
+    }
+
+    @Test fun firstTenMinutesRetryFast() {
+        val t = startTv(); connect()
+        TvLink.startSession("test")
+        val tries = dropEveryConnection()
+        t.stop()
+        Thread.sleep(5000)
+        assertTrue("tries after 1, 2 and 4 s (${tries.get()})", tries.get() >= 3)
+    }
+
+    @Test fun afterTenMinutesDownRetryEveryFewMinutesButACommandTriesAtOnce() {
+        val t = startTv(); connect()
+        TvLink.startSession("test")
+        // Every look at the clock is 11 minutes later: the link has been down for more than 10 min at the first try.
+        var now = 1_000_000L
+        TvLink.clock = { now.also { now += 11 * 60_000L } }
+        val tries = dropEveryConnection()
+        t.stop()
+        assertTrue(waitFor { tries.get() >= 1 })
+        Thread.sleep(4000)
+        assertEquals("one try, the next minutes later", 1, tries.get())
+        TvLink.command(Cmd.PAUSE)
+        assertTrue("a command doesn't wait minutes for the next try", waitFor(3000) { tries.get() >= 2 })
+    }
+
+    @Test fun backOffStretchesToMinutes() {
+        assertEquals(2000L, TvLink.nextWait(1000, 60_000))
+        assertEquals(15_000L, TvLink.nextWait(15_000, 9 * 60_000L))
+        assertEquals(60_000L, TvLink.nextWait(15_000, TvLink.SLOW_AFTER_MS))
+        assertEquals(5 * 60_000L, TvLink.nextWait(4 * 60_000L, 3 * 3600_000L))
+    }
+}

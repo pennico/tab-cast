@@ -215,7 +215,7 @@ class TvRemoteActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        TvLink.previewOn(3, 640)
+        TvLink.use("remote") // reconnects if the unused link was closed meanwhile; show() asks for the preview
     }
 
     /** Absolute seek when the position is known (safe to send again after a reconnect), else relative. */
@@ -229,6 +229,8 @@ class TvRemoteActivity : AppCompatActivity() {
 
     override fun onStop() {
         TvLink.previewOff()
+        TvLink.release("remote")
+        previewAsked = false
         super.onStop()
     }
 
@@ -252,7 +254,12 @@ class TvRemoteActivity : AppCompatActivity() {
         else -> super.onKeyDown(keyCode, event)
     }
 
+    /** The preview was asked for on the current link (a new link, after a reconnect, needs it asked again). */
+    private var previewAsked = false
+
     private fun show(s: TvLink.State) {
+        if (s.connected && !previewAsked) TvLink.previewOn(3, 640)
+        previewAsked = s.connected
         val tv = s.tvName ?: "the TV"
         val mirror = s.mode == "mirror"
         val film = s.film && s.mode == "player" || mirror

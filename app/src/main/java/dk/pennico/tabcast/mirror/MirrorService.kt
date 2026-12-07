@@ -361,6 +361,7 @@ class MirrorService : Service() {
         val r = newReader(f)
         shownSize = sw to sh
         TvLink.onKeyframeWanted = { h.post { keyframeWanted() } }
+        TvLink.use("mirror") // the link stays open while mirroring, also without a page session
         TvLink.mirrorStart(boxW, boxH, RATE, 2)
         vd = p.createVirtualDisplay("tabcast-mirror", aw, ah, resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, h)
@@ -531,6 +532,7 @@ class MirrorService : Service() {
         AppLog.i("mirror: stopped ($why) after $secs s, ${framesBefore + (enc?.frames ?: 0)} frames, ${recovery.lostTotal} encoder(s) lost")
         TvLink.onKeyframeWanted = null
         TvLink.mirrorStop(tell?.takeIf { tellTv })
+        TvLink.release("mirror")
         runCatching { unregisterReceiver(screenOff) }
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displays) }
         h.removeCallbacksAndMessages(null)

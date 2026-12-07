@@ -11,6 +11,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.cast.CastService
@@ -21,6 +22,9 @@ import dk.pennico.tabcast.tvlink.TvLink
 import dk.pennico.tabcast.ui.TvFlow
 import dk.pennico.tabcast.ui.TvRemoteActivity
 import dk.pennico.tabcast.ui.dialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -88,14 +92,17 @@ object FileCast {
                     "Update it in Droid-ify on the TV, then try again.").setPositiveButton("OK") { _, _ -> done(false) }.show()
                 return@withTv
             }
-            val err = start(act, p)
-            if (err != null) { Toast.makeText(act, err, Toast.LENGTH_LONG).show(); done(false); return@withTv }
-            act.startActivity(Intent(act, TvRemoteActivity::class.java))
-            done(true)
+            act.lifecycleScope.launch {
+                // Looking for subtitles lists the film's folder and reads a file: never on the main thread.
+                val err = withContext(Dispatchers.IO) { start(act.applicationContext, p) }
+                if (err != null) { Toast.makeText(act, err, Toast.LENGTH_LONG).show(); done(false); return@launch }
+                if (!act.isFinishing && !act.isDestroyed) act.startActivity(Intent(act, TvRemoteActivity::class.java))
+                done(true)
+            }
         }
     }
 
-    /** Serves [p] and sends it to the TV (the link is up). Null when it went, else why not. */
+    /** Serves [p] and sends it to the TV (the link is up). Null when it went, else why not. Off the main thread. */
     private fun start(ctx: Context, p: Picked): String? {
         val ip = Net.localIpv4(ctx)?.first ?: run { p.pfd.close(); return "The tablet has no Wi-Fi address" }
         stop("next film")
@@ -129,7 +136,7 @@ object FileCast {
      * can read the folder, else the file chosen for this film before ("Subtitles… › Choose a subtitle file").
      */
     private fun subtitlesFor(ctx: Context, p: Picked, id: String): Subtitles.Ready? {
-        findSubtitles(p)?.let { f ->
+        findSubtitles(p.path)?.let { f ->
             val r = runCatching { Subtitles.prepare(f.name, f.readBytes()) }.getOrNull()
             if (r != null) { AppLog.i("file: subtitles next to the film: ${f.name} (${r.charset}, ${r.source}, ${r.cues} lines)"); return r }
             AppLog.i("file: ${f.name} next to the film isn't a subtitle file Tab Cast can use")
@@ -247,19 +254,21 @@ object FileCast {
      * lets Tab Cast see it with "All files access" (optional: `adb shell appops set --uid dk.pennico.tabcast
      * MANAGE_EXTERNAL_STORAGE allow`); without it there are none, and embedded subtitles still work.
      */
-    private fun findSubtitles(p: Picked): File? {
-        val path = p.path ?: return null
-        val film = File(path)
+    internal fun findSubtitles(path: String?): File? {
+        val film = File(path ?: return null)
         val base = film.nameWithoutExtension
         val dir = film.parentFile ?: return null
         val exts = Subtitles.EXTENSIONS
-        val direct = exts.map { File(dir, "$base.$it") }.firstOrNull { runCatching { it.canRead() && it.length() > 0 }.getOrDefault(false) }
+        // Size checked before anything is read: a big file with a subtitle name would only be rejected once in memory.
+        fun usable(f: File) = runCatching { f.canRead() && f.length() in 1L..Subtitles.MAX_BYTES.toLong() }.getOrDefault(false)
+        val direct = exts.map { File(dir, "$base.$it") }.firstOrNull { usable(it) }
         if (direct != null) return direct
         val list = runCatching { dir.listFiles() }.getOrNull() ?: run {
             AppLog.i("file: can't look for subtitles next to the film (no all-files access)"); return null
         }
-        return list.filter { f -> f.name.startsWith("$base.") && f.extension.lowercase() in exts && f.canRead() }
-            .minByOrNull { it.name.length }
+        val named = list.filter { f -> f.name.startsWith("$base.") && f.extension.lowercase() in exts }
+        named.filter { it.length() > Subtitles.MAX_BYTES }.forEach { AppLog.i("file: ${it.name} next to the film is too big for subtitles (${it.length() shr 20} MB); skipped") }
+        return named.filter { usable(it) }.minByOrNull { it.name.length }
     }
 
     fun mimeOf(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
