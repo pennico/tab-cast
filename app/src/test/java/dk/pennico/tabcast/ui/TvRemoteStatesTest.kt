@@ -48,13 +48,15 @@ import java.util.concurrent.CopyOnWriteArrayList
 class TvRemoteStatesTest {
     private lateinit var tv: LinkServer
     private val cmds = CopyOnWriteArrayList<Map<String, String>>()
+    private val files = CopyOnWriteArrayList<Map<String, String>>()
     @Volatile private var tablet: Peer? = null
     private var c: ActivityController<TvRemoteActivity>? = null
 
     @Before fun fakeTv() {
+        TvLink.disconnect() // whatever an earlier test left (a connect still on its way) can't touch this link's state
         tv = LinkServer(0, "fake-tv", helloAck = { mapOf("name" to "Test TV", "screen" to "1920x1080", "files" to "1") }) { p ->
             tablet = p
-            p.onMessage = { m -> if (m.type == Wire.CMD) cmds += m.kv() }
+            p.onMessage = { m -> if (m.type == Wire.CMD) cmds += m.kv() else if (m.type == Wire.FILE) files += m.kv() }
         }
         tv.start()
         TvLink.port = tv.localPort
@@ -162,6 +164,35 @@ class TvRemoteStatesTest {
         val why = FileCast.addSubtitles(ctx, Uri.fromFile(srt))
         assertNotNull(why)
         assertTrue(why, why!!.startsWith("The tablet can't open the film again"))
+    }
+
+    /** The film is still on the tablet: it is served again, and the TV gets it with the chosen subtitle file. */
+    @Test fun aSubtitleFileForTheFilmTheTvPlaysServesTheFilmAgainWithIt() {
+        val ctx = ApplicationProvider.getApplicationContext<TabCastApp>()
+        val movie = File(File(ctx.cacheDir, "films").apply { mkdirs() }, "Big film.mkv").apply { writeBytes(ByteArray(1000)) }
+        val srt = File(ctx.cacheDir, "film.srt").apply { writeText("1\n00:00:01,000 --> 00:00:02,000\nHello\n") }
+        // The tablet's Wi-Fi address (the film is served from it).
+        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        val lp = android.net.LinkProperties()
+        val la = android.net.LinkAddress::class.java.getConstructor(String::class.java).newInstance("192.0.2.5/24")
+        android.net.LinkProperties::class.java.getMethod("addLinkAddress", android.net.LinkAddress::class.java).invoke(lp, la)
+        shadowOf(cm).setLinkProperties(cm.activeNetwork, lp)
+        try {
+            TabCastApp.prefs.lastFile = "${Uri.fromFile(movie)}\nBig film.mkv|1000"
+            open()
+            film(Status.S_TRACKS to "", Status.S_TRACK to -1)
+            assertTrue(FileCast.canAddSubtitles)
+            assertNull(FileCast.addSubtitles(ctx, Uri.fromFile(srt)))
+            assertEquals("Big film.mkv", FileCast.serving)
+            assertTrue(pump { files.isNotEmpty() })
+            val kv = files.last()
+            assertEquals("Big film.mkv|1000", kv["id"])
+            assertTrue("the film from the tablet's address: $kv", kv["url"].orEmpty().startsWith("http://192.0.2.5:"))
+            assertTrue("with the subtitle file: $kv", kv["subs"].orEmpty().startsWith("http://192.0.2.5:"))
+        } finally {
+            shadowOf(cm).setLinkProperties(cm.activeNetwork, null)
+            FileCast.stop("test")
+        }
     }
 
     @Test fun mirroringShowsNoSeekOrPlayPauseAndSaysWhatIsShown() {

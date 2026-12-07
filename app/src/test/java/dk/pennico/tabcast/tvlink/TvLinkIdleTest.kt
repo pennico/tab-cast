@@ -29,6 +29,7 @@ class TvLinkIdleTest {
     private var tv: LinkServer? = null
     private var dropper: ServerSocket? = null
     @Volatile private var tablet: Peer? = null
+    private var silent: ServerSocket? = null
 
     private fun startTv(port: Int = 0): LinkServer =
         LinkServer(port, "fake-tv", helloAck = { mapOf("name" to "Test TV", "acks" to 1) }) { p -> tablet = p }
@@ -63,7 +64,9 @@ class TvLinkIdleTest {
     @After fun stop() {
         TvLink.disconnect()
         TvLink.idleCloseMs = 60_000L
-        TvLink.clock = System::currentTimeMillis
+        TvLink.connectGraceMs = 5 * 60_000L
+        silent?.close()
+        TvLink.clock = android.os.SystemClock::elapsedRealtime
         tv?.stop()
         dropper?.close()
     }
@@ -126,6 +129,43 @@ class TvLinkIdleTest {
         assertEquals("one try, the next minutes later", 1, tries.get())
         TvLink.command(Cmd.PAUSE)
         assertTrue("a command doesn't wait minutes for the next try", waitFor(3000) { tries.get() >= 2 })
+    }
+
+    /** A link connected for something that then didn't happen (a PIN or capture question cancelled) closes by itself. */
+    @Test fun aLinkNobodyWentOnToUseCloses() {
+        TvLink.connectGraceMs = 300
+        startTv(); connect()
+        assertTrue("closed after the grace", waitFor { !TvLink.connected })
+    }
+
+    @Test fun aLinkInUseIsNotClosedByTheGrace() {
+        TvLink.connectGraceMs = 300
+        startTv(); connect()
+        TvLink.use("remote")
+        Thread.sleep(800)
+        assertTrue(TvLink.connected)
+        TvLink.release("remote")
+    }
+
+    /**
+     * An older connect (to a TV that doesn't answer) fails after a newer one has connected: it must not mark the working
+     * link as down (the remote said "Not connected", a cast was ended as unreachable).
+     */
+    @Test fun anOlderConnectThatFailsLaterLeavesTheNewLinkAlone() {
+        // Takes the connection but never answers the handshake: the connect fails after its 3 s read timeout.
+        val s = ServerSocket().apply { bind(InetSocketAddress("127.0.0.1", 0)) }
+        silent = s
+        TvLink.port = s.localPort
+        var old: String? = null
+        val t = Thread { old = runBlocking { TvLink.connect("127.0.0.1", "Old TV") } }.apply { start() }
+        Thread.sleep(300)
+        startTv(); connect()
+        t.join(10_000)
+        assertTrue("the old connect failed: $old", old != null)
+        val st = TvLink.state.value
+        assertTrue("still connected ($st)", st.connected && TvLink.connected)
+        assertNull(st.error)
+        assertEquals("Test TV", st.tvName)
     }
 
     @Test fun backOffStretchesToMinutes() {

@@ -24,6 +24,7 @@ import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.R
 import dk.pennico.tabcast.ui.RemoteActivity
 import dk.pennico.tabcast.link.Wire
+import dk.pennico.tabcast.mirror.MirrorService
 import dk.pennico.tabcast.tvlink.TvLink
 import dk.pennico.tabcast.ui.TvRemoteActivity
 import kotlinx.coroutines.Job
@@ -56,7 +57,7 @@ class CastService : Service() {
         @Suppress("DEPRECATION")
         private const val WIFI_MODE = WifiManager.WIFI_MODE_FULL_HIGH_PERF
         /** The clock for how long the TV has been unreachable (tests set a fake one). */
-        @androidx.annotation.VisibleForTesting var clock: () -> Long = System::currentTimeMillis
+        @androidx.annotation.VisibleForTesting var clock: () -> Long = android.os.SystemClock::elapsedRealtime
         const val A_TOGGLE = "dk.pennico.tabcast.TOGGLE"
         const val A_BACK = "dk.pennico.tabcast.BACK"
         const val A_FWD = "dk.pennico.tabcast.FWD"
@@ -88,6 +89,8 @@ class CastService : Service() {
         val note: String?,
         val error: String?,
         val relayed: Boolean,
+        /** Tab Cast TV shows the tablet's mirrored screen: there is nothing to pause or seek, only Stop. */
+        val mirror: Boolean = false,
     )
 
     private fun view(c: CastState, t: TvLink.State): View =
@@ -105,7 +108,8 @@ class CastService : Service() {
                 t.film -> t.heldTo?.let { h -> "on the TV up to ${dk.pennico.tabcast.ui.fmtTime(h - h % 60)}" } // minutes: no redraw every second
                 else -> null
             },
-            t.status[Wire.Status.ERROR]?.takeIf { it.isNotBlank() } ?: t.error.takeIf { !t.connected }, false)
+            t.status[Wire.Status.ERROR]?.takeIf { it.isNotBlank() } ?: t.error.takeIf { !t.connected }, false,
+            mirror = t.mode == "mirror")
 
     private val scope = MainScope()
     private lateinit var session: MediaSessionCompat
@@ -120,11 +124,20 @@ class CastService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     // ---------------------------------------------------------------------------------- commands, to either source
-    private fun play() { AppLog.i("media control: play (${src()})"); if (cur.tv) TvLink.command(Wire.Cmd.PLAY) else CastManager.play() }
-    private fun pause() { AppLog.i("media control: pause (${src()})"); if (cur.tv) TvLink.command(Wire.Cmd.PAUSE) else CastManager.pause() }
+    /** While mirroring the TV shows the tablet's screen: play, pause and seek would go to an empty page (headset, lock screen). */
+    private fun mirroring(what: String): Boolean {
+        if (cur.mirror) AppLog.i("media control: $what ignored (the TV shows the mirrored screen)")
+        return cur.mirror
+    }
+    private fun play() { if (mirroring("play")) return; AppLog.i("media control: play (${src()})"); if (cur.tv) TvLink.command(Wire.Cmd.PLAY) else CastManager.play() }
+    private fun pause() { if (mirroring("pause")) return; AppLog.i("media control: pause (${src()})"); if (cur.tv) TvLink.command(Wire.Cmd.PAUSE) else CastManager.pause() }
     private fun toggle() = if (cur.playback == Play.PLAYING) pause() else play()
-    private fun seekTo(t: Double) { AppLog.i("media control: seek to ${t.toInt()} s (${src()})"); if (cur.tv) TvLink.command(Wire.Cmd.SEEK, t.coerceAtLeast(0.0)) else CastManager.seekTo(t) }
+    private fun seekTo(t: Double) {
+        if (mirroring("seek")) return
+        AppLog.i("media control: seek to ${t.toInt()} s (${src()})"); if (cur.tv) TvLink.command(Wire.Cmd.SEEK, t.coerceAtLeast(0.0)) else CastManager.seekTo(t)
+    }
     private fun seekBy(d: Double) {
+        if (mirroring("seek")) return
         if (!cur.tv) { AppLog.i("media control: seek ${d.toInt()} s (${src()})"); CastManager.seekBy(d); return }
         val max = if (cur.duration > 0) cur.duration - 1 else Double.MAX_VALUE
         seekTo((cur.time + d).coerceIn(0.0, max)) // absolute: safe to send again after a reconnect
@@ -177,7 +190,7 @@ class CastService : Service() {
                 syncLocks(v, null)
                 checkAway(v)
                 // The position changes every second; redraw the notification only when what it shows changes.
-                val key = "${v.tv}|${v.title}|${v.device}|${v.playback}|${v.relayed}|${v.error}|${v.note}|${v.active}"
+                val key = "${v.tv}|${v.title}|${v.device}|${v.playback}|${v.relayed}|${v.error}|${v.note}|${v.active}|${v.mirror}"
                 if (key != shown) {
                     if (shown.substringBefore('|') != key.substringBefore('|')) AppLog.i("media session: ${src()} \"${v.title}\" on ${v.device}")
                     shown = key; nm.notify(ID, build(v))
@@ -293,6 +306,8 @@ class CastService : Service() {
             TvLink.endSession("Stop")
         }
         dk.pennico.tabcast.files.FileCast.stop("Stop")
+        // Mirroring too (its capture would otherwise run on until it sees the TV leave the mirrored picture).
+        if (MirrorService.state.value.running) MirrorService.stop(this)
         if (CastManager.state.value.active) CastManager.stop() else if (!cur.tv) stopLeftoverThenQuit()
         if (!leftoverRunning) { stopForegroundNow(); stopSelf() }
     }
@@ -326,9 +341,9 @@ class CastService : Service() {
         }
         session.setPlaybackState(PlaybackStateCompat.Builder()
             .setState(st, (v.time * 1000).toLong(), if (v.playback == Play.PLAYING) 1f else 0f)
-            .setActions(PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                PlaybackStateCompat.ACTION_SEEK_TO or PlaybackStateCompat.ACTION_STOP or PlaybackStateCompat.ACTION_FAST_FORWARD or
-                PlaybackStateCompat.ACTION_REWIND)
+            .setActions(if (v.mirror) PlaybackStateCompat.ACTION_STOP else PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SEEK_TO or
+                PlaybackStateCompat.ACTION_STOP or PlaybackStateCompat.ACTION_FAST_FORWARD or PlaybackStateCompat.ACTION_REWIND)
             .build())
         session.setMetadata(MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, v.title)
@@ -353,7 +368,7 @@ class CastService : Service() {
             v.note?.let { append(" · ").append(it) }
             v.error?.let { append(" · ").append(it) }
         }
-        return NotificationCompat.Builder(this, CH)
+        val b = NotificationCompat.Builder(this, CH)
             .setSmallIcon(R.drawable.ic_cast)
             .setContentTitle(v.title)
             .setContentText(text)
@@ -362,12 +377,19 @@ class CastService : Service() {
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .addAction(R.drawable.ic_replay10, "Back 10 s", pi(A_BACK, 1))
-            .addAction(if (playing) R.drawable.ic_pause else R.drawable.ic_play, if (playing) "Pause" else "Play", pi(A_TOGGLE, 2))
-            .addAction(R.drawable.ic_forward30, "Forward 30 s", pi(A_FWD, 3))
-            .addAction(R.drawable.ic_stop, "Stop", pi(A_STOP, 4))
-            .setStyle(androidx.media.app.NotificationCompat.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
-            .build()
+        val style = androidx.media.app.NotificationCompat.MediaStyle().setMediaSession(session.sessionToken)
+        if (v.mirror) {
+            // The mirrored screen has no position or pause: only Stop.
+            b.addAction(R.drawable.ic_stop, "Stop", pi(A_STOP, 4))
+            style.setShowActionsInCompactView(0)
+        } else {
+            b.addAction(R.drawable.ic_replay10, "Back 10 s", pi(A_BACK, 1))
+                .addAction(if (playing) R.drawable.ic_pause else R.drawable.ic_play, if (playing) "Pause" else "Play", pi(A_TOGGLE, 2))
+                .addAction(R.drawable.ic_forward30, "Forward 30 s", pi(A_FWD, 3))
+                .addAction(R.drawable.ic_stop, "Stop", pi(A_STOP, 4))
+            style.setShowActionsInCompactView(0, 1, 2)
+        }
+        return b.setStyle(style).build()
     }
 
     override fun onDestroy() {

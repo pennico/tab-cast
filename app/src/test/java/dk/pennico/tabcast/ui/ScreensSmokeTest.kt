@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.cast.Device
 import dk.pennico.tabcast.cast.Protocol
+import dk.pennico.tabcast.tvlink.TvLink
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -37,13 +38,16 @@ class ScreensSmokeTest {
     }
 
     @Test fun devicesSettingsRulesLogRemote() {
-        TabCastApp.devices.add(Device("TV", Protocol.FCAST, "192.0.2.10"))
+        // This tablet itself, where nothing listens on the TV port: the screens that connect fail at once (an address
+        // that doesn't answer kept a connect going for 3 s, into the next test).
+        TabCastApp.devices.add(Device("TV", Protocol.FCAST, "127.0.0.1"))
         TabCastApp.prefs.defaultDevice = TabCastApp.devices.all().first().key
-        assertEquals("192.0.2.10", CastFlow.defaultDevice()?.host)
-        for (c in listOf(DevicesActivity::class.java, SettingsActivity::class.java, RulesActivity::class.java,
-            LogActivity::class.java, RemoteActivity::class.java, TvRemoteActivity::class.java, FilesActivity::class.java, MirrorActivity::class.java)) {
-            Robolectric.buildActivity(c).setup().get()
-        }
+        assertEquals("127.0.0.1", CastFlow.defaultDevice()?.host)
+        val opened = listOf(DevicesActivity::class.java, SettingsActivity::class.java, RulesActivity::class.java,
+            LogActivity::class.java, RemoteActivity::class.java, TvRemoteActivity::class.java, FilesActivity::class.java,
+            MirrorActivity::class.java).map { c -> Robolectric.buildActivity(c).setup() }
+        opened.reversed().forEach { it.pause().stop().destroy() }
+        TvLink.disconnect()
     }
 
     @Test fun shareWithoutLinkAndOpenAlias() {

@@ -105,6 +105,10 @@ object CastManager {
     @Volatile private var relaySession: RelayServer.Session? = null
     /** Bumped by every cast and by Stop: a cast still on its way checks it before telling the TV to play. */
     private val castGen = java.util.concurrent.atomic.AtomicInteger()
+    /** Bumped by Stop only: a cast that was replaced by a newer one must not tell the TV to stop (that would stop the new one). */
+    private val stopGen = java.util.concurrent.atomic.AtomicInteger()
+    /** Tests: in place of the connection to the TV (the FCast library is native code). */
+    @androidx.annotation.VisibleForTesting internal var connectForTest: (suspend (Device) -> String)? = null
     /** Stop and disconnect run here, never on the cast thread, which may be stuck in a slow TV call. */
     private val stopExec = Executors.newCachedThreadPool { r -> Thread(r, "tv-stop").apply { isDaemon = true } }
 
@@ -138,16 +142,24 @@ object CastManager {
      */
     suspend fun cast(d: Device, m: CastMedia, confirmSwitch: suspend (saved: Device, found: Device) -> Boolean = { _, _ -> false }): String? {
         val gen = castGen.incrementAndGet()
-        return withContext(dispatcher) { castImpl(d, m, gen, confirmSwitch) }
+        val stops = stopGen.get()
+        return withContext(dispatcher) { castImpl(d, m, gen, stops, confirmSwitch) }
     }
 
-    /** Takes [target] as the saved TV's new entry (and default) in place of [d]. */
-    private fun switchTo(d: Device, target: Device) {
-        TabCastApp.devices.replace(d, target)
+    /**
+     * Takes [target] as the saved TV's new entry (and default) in place of [d]. When [target] is already saved (another
+     * of the user's TVs), that entry stays and [d]'s goes: no TV twice in the list.
+     */
+    internal fun switchTo(d: Device, target: Device) {
+        val devices = TabCastApp.devices
+        if (target.key != d.key && devices.all().any { it.key == target.key }) devices.remove(d) else devices.replace(d, target)
         if (TabCastApp.prefs.defaultDevice == d.key) TabCastApp.prefs.defaultDevice = target.key
     }
 
-    private suspend fun castImpl(d: Device, m: CastMedia, gen: Int,
+    /** Stop came while a cast was being set up ([gen] is no longer the newest): nothing more may be done or shown for it. */
+    private class StoppedMeanwhile : IOException("stopped")
+
+    private suspend fun castImpl(d: Device, m: CastMedia, gen: Int, stops: Int,
                                  confirmSwitch: suspend (Device, Device) -> Boolean): String? {
         var opened: RelayServer.Session? = null // the relay session this call opened: closed again if it is dropped
         fun dropOpened() {
@@ -162,7 +174,9 @@ object CastManager {
                     playback = Play.BUFFERING, time = 0.0, duration = 0.0, quality = null)
             }
             var target = d
-            val ip = try { connect(d) } catch (e: IOException) {
+            val connectTo: suspend (Device) -> String = connectForTest ?: { connect(it) }
+            val ip = try { connectTo(d) } catch (e: IOException) {
+                if (gen != castGen.get()) throw StoppedMeanwhile() // no scan, no question for a cast that is over
                 AppLog.i("connect failed (${e.message}); scanning for the TV on port ${d.port}")
                 val found = Net.scan(app, listOf(d.protocol))
                 target = when (val c = MovedTv.choose(d, found)) {
@@ -179,12 +193,13 @@ object CastManager {
                             throw IOException("Your TV wasn't found at ${d.host}. ${c.device.name} at ${c.device.host} answered, " +
                                 "but Tab Cast didn't use it. Check that the TV is on, or add it again under Set up TVs.")
                         }
+                        if (gen != castGen.get()) throw StoppedMeanwhile() // the saved TV stays as it is
                         AppLog.i("switching from ${d.host} to \"${c.device.name}\" at ${c.device.host} (the user said yes)")
                         c.device
                     }
                 }
                 switchTo(d, target)
-                connect(target)
+                connectTo(target)
             }
             val prefs = TabCastApp.prefs
             val useRelay = m.forceRelay ?: if (target.protocol == Protocol.CHROMECAST) prefs.relayChromecast else prefs.relayFcast
@@ -233,27 +248,42 @@ object CastManager {
             dev.load(LoadRequest.Url(m.mime, url, 0.0, null, null, meta, tvHeaders))
             // Stop can come while the TV takes the load (it may take seconds): then the TV is told to stop again and
             // nothing here may mark the cast as on.
-            if (gen != castGen.get()) return droppedAfterLoad(dev, m, ::dropOpened)
+            if (gen != castGen.get()) return droppedAfterLoad(dev, m, stops != stopGen.get(), ::dropOpened)
             TabCastApp.prefs.castingOn = target.key
-            if (gen != castGen.get()) { TabCastApp.prefs.castingOn = null; return droppedAfterLoad(dev, m, ::dropOpened) }
+            if (gen != castGen.get()) {
+                val stopped = stops != stopGen.get()
+                if (stopped) TabCastApp.prefs.castingOn = null
+                return droppedAfterLoad(dev, m, stopped, ::dropOpened)
+            }
             _state.update { it.copy(device = target, relayed = useRelay, canVolume = dev.supportsFeature(DeviceFeature.SET_VOLUME)) }
             if (masterViaTablet) opened?.let { watchMasterFetch(it, m, meta, tvHeaders) }
             keepAlive(gen)
             null
         } catch (e: Exception) {
-            AppLog.e("cast failed", e)
             dropOpened()
+            // Stopped, or replaced by a newer cast, while it was being set up: nothing to show, nothing to end here.
+            if (gen != castGen.get()) { AppLog.i("cast of ${m.title} ended while it was set up (${e.message})"); return STOPPED }
+            AppLog.e("cast failed", e)
             val msg = e.message ?: e.javaClass.simpleName
-            _state.update { it.copy(error = msg, playback = Play.IDLE) }
+            // Nothing plays: the cast is over on the tablet too (else the notification, the wake and Wi-Fi locks stayed
+            // on, "reconnecting…", for hours). castingOn stays: it may name an earlier cast still on another TV.
+            _state.update { it.copy(error = msg, playback = Play.IDLE, active = false) }
+            CastService.stop(app)
             msg
         }
     }
 
-    /** A Stop came while the TV took the load: tell the TV to stop (off the cast thread) and close what was opened. */
-    private fun droppedAfterLoad(dev: CastingDevice, m: CastMedia, dropOpened: () -> Unit): String {
-        AppLog.i("cast of ${m.title} stopped while the TV was loading it; telling the TV to stop")
+    /**
+     * The cast was stopped or replaced while the TV took the load: close what was opened; when it was stopped ([stopped])
+     * tell the TV to stop too (off the cast thread). A newer cast is left alone: a Stop sent now could reach the TV after
+     * its load, or drop its connection.
+     */
+    private fun droppedAfterLoad(dev: CastingDevice, m: CastMedia, stopped: Boolean, dropOpened: () -> Unit): String {
         dropOpened()
-        withDeadline("Stop", dev) { it.stopPlayback() }
+        if (stopped) {
+            AppLog.i("cast of ${m.title} stopped while the TV was loading it; telling the TV to stop")
+            withDeadline("Stop", dev) { it.stopPlayback() }
+        } else AppLog.i("cast of ${m.title} replaced by a newer one while the TV was loading it")
         return STOPPED
     }
 
@@ -412,6 +442,7 @@ object CastManager {
      * is dropped so the next cast starts clean. Nothing here waits for the cast thread.
      */
     fun stop() {
+        stopGen.incrementAndGet()
         castGen.incrementAndGet()
         TabCastApp.prefs.castingOn = null
         relaySession?.let { relay.close(it.id) }
@@ -424,6 +455,7 @@ object CastManager {
     }
 
     fun disconnect() {
+        stopGen.incrementAndGet()
         castGen.incrementAndGet()
         TabCastApp.prefs.castingOn = null
         relaySession = null

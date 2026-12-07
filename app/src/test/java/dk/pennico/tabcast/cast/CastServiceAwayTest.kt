@@ -41,7 +41,7 @@ class CastServiceAwayTest {
 
     @After fun stop() {
         TvLink.disconnect()
-        CastService.clock = System::currentTimeMillis
+        CastService.clock = android.os.SystemClock::elapsedRealtime
         TvLink.port = Wire.PORT
         tv?.stop()
     }

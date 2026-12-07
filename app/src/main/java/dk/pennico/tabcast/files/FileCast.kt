@@ -11,7 +11,6 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
 import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.cast.CastService
@@ -22,7 +21,9 @@ import dk.pennico.tabcast.tvlink.TvLink
 import dk.pennico.tabcast.ui.TvFlow
 import dk.pennico.tabcast.ui.TvRemoteActivity
 import dk.pennico.tabcast.ui.dialog
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -45,6 +46,8 @@ object FileCast {
                           val hostPort: String, val id: String, val rate: Int)
 
     private val server = FileServer { AppLog.i(it) }
+    /** A film's set-up, which runs to its end whatever the screen that started it does. */
+    private val setUp = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var current: Serving? = null
 
     /** The film being served (its name), if any. */
@@ -92,12 +95,21 @@ object FileCast {
                     TvFlow.UPDATE_TV).setPositiveButton("OK") { _, _ -> done(false) }.show()
                 return@withTv
             }
-            act.lifecycleScope.launch {
-                // Looking for subtitles lists the film's folder and reads a file: never on the main thread.
-                val err = withContext(Dispatchers.IO) { start(act.applicationContext, p) }
-                if (err != null) { Toast.makeText(act, err, Toast.LENGTH_LONG).show(); done(false); return@launch }
-                if (!act.isFinishing && !act.isDestroyed) act.startActivity(Intent(act, TvRemoteActivity::class.java))
-                done(true)
+            // Looking for subtitles lists the film's folder and reads a file: never on the main thread. Not in the
+            // activity's scope: a turn or Back while it runs would cancel it, and the file would stay open, uncast and
+            // unexplained.
+            val app = act.applicationContext
+            setUp.launch {
+                val err = try { start(app, p) } catch (e: Exception) {
+                    AppLog.e("file: set-up failed", e)
+                    runCatching { p.pfd.close() }
+                    "Tab Cast couldn't serve the film (${e.message ?: e.javaClass.simpleName})"
+                }
+                withContext(Dispatchers.Main) {
+                    if (err != null) Toast.makeText(app, err, Toast.LENGTH_LONG).show()
+                    else if (!act.isFinishing && !act.isDestroyed) act.startActivity(Intent(act, TvRemoteActivity::class.java))
+                    done(err == null)
+                }
             }
         }
     }

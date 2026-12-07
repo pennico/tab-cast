@@ -48,7 +48,7 @@ object TabletUpdates {
     }
 
     /** Forgets what a test's check left behind (the state is app-wide). */
-    @androidx.annotation.VisibleForTesting fun resetForTests() { _state.value = State(); lastCheck = 0 }
+    @androidx.annotation.VisibleForTesting fun resetForTests() { _state.value = State(); lastCheck = 0; busy = false }
 
     private fun set(line: String, avail: Release? = _state.value.available) {
         _state.value = State(avail, line, busy)
