@@ -6,6 +6,8 @@
 #   - every filter list that shared/src/main/assets/filters/lists.txt ships (not marked "download") is in
 #     assets/filters/<name>.txt and not empty, and lists.txt itself is there
 #   - tablet app: lib/<abi>/libtcmirror.so for every ABI it ships
+#   - THIRD_PARTY.md names every native library, every part of the bundled Python archive and every Rust crate the
+#     FCast SDK's library carries (tools/check-third-party.py)
 #   - with a debug APK given: the bundled archives lib/<abi>/*.zip.so (yt-dlp's Python) are byte for byte the same in
 #     both builds (the release packaging must not change them)
 # Needs aapt2 and apksigner on the PATH (tools/env.sh).
@@ -52,6 +54,8 @@ if [ "$m" = app ]; then
     [ -n "$abis" ] || no "no native libraries at all"
     for a in $abis; do has "lib/$a/libtcmirror.so" || no "lib/$a/libtcmirror.so missing"; done
 fi
+
+python3 -I tools/check-third-party.py "$apk" || no "THIRD_PARTY.md does not name everything the APK ships"
 
 if [ -n "$dbg" ]; then
     # shellcheck disable=SC2016

@@ -6,9 +6,11 @@ Both apps (tablet Settings > Help, the TV's start screen) open that page. It hol
   - Tab Cast's own licence line and the source code address,
   - THIRD_PARTY.md (every library in the APKs, its version, licence and source), without its "Test data" part,
   - the notices the licences ask for: the MIT copyright notices (tools/licences/MIT-*.txt and the ones bundled inside
-    jackson-core), the EasyList attribution, JNA's licence choice, and the NOTICE file of every Apache library that
-    ships one, read from the library jars in the Gradle cache,
-  - the full licence texts: GPL-3.0 (LICENSE), Apache-2.0, the CPython licence (PSF-2.0) and the Unlicense
+    jackson-core), the notices of the libraries in the bundled Python build (tools/licences/python/) and of the Rust
+    crates in the FCast SDK that are not used under Apache-2.0 (tools/licences/rust/), the EasyList attribution,
+    JNA's licence choice, and the NOTICE file of every Apache library that ships one, read from the library jars in
+    the Gradle cache,
+  - the full licence texts: GPL-3.0 (LICENSE), Apache-2.0, MPL-2.0, the CPython licence (PSF-2.0) and the Unlicense
     (tools/licences/).
 
 Usage (from the repo root, after a build so the Gradle cache holds the jars):
@@ -47,7 +49,27 @@ NOTICE_JARS = [
 MIT_NOTICES = [
     ("FCast sender SDK (FUTO)", "MIT-fcast-sdk.txt"),
     ("QuickJS", "MIT-quickjs.txt"),
-    ("libffi (in the CPython build)", "MIT-libffi.txt"),
+    ("libffi (in the Python build)", "MIT-libffi.txt"),
+    ("bzip2 (in the Python build)", "python/bzip2.txt"),
+    ("zlib (in the Python build)", "python/zlib.txt"),
+    ("Expat (in the Python build)", "python/expat.txt"),
+    ("ncurses (in the Python build)", "python/ncurses.txt"),
+    ("crypt(3) by Michael Dipperstein, libcrypt (in the Python build; the licence as Termux ships it)", "python/termux-libcrypt.txt"),
+    ("libandroid-support (in the Python build)", "python/termux-libandroid-support.txt"),
+    ("libandroid-posix-semaphore (in the Python build)", "python/termux-libandroid-posix-semaphore.txt"),
+    ("PyCryptodome (in the Python build)", "python/pycryptodome.txt"),
+    ("Rust crate ring (in the FCast SDK)", "rust/ring.txt"),
+    ("Rust crate rustls-webpki (in the FCast SDK)", "rust/rustls-webpki.txt"),
+    ("Rust crate untrusted (in the FCast SDK)", "rust/untrusted.txt"),
+    ("Rust crate subtle (in the FCast SDK)", "rust/subtle.txt"),
+    ("Rust crate tokio (in the FCast SDK)", "rust/tokio.txt"),
+    ("Rust crate bytes (in the FCast SDK)", "rust/bytes.txt"),
+    ("Rust crate mio (in the FCast SDK)", "rust/mio.txt"),
+    ("Rust crate slab (in the FCast SDK)", "rust/slab.txt"),
+    ("Rust crate http-range (in the FCast SDK)", "rust/http-range.txt"),
+    ("Rust crate cargo_metadata (in the FCast SDK)", "rust/cargo_metadata.txt"),
+    ("Rust crates icu_*, litemap, potential_utf, tinystr, writeable, yoke, zerofrom, zerotrie, zerovec (ICU4X, in the "
+     "FCast SDK)", "rust/unicode-3.0-icu4x.txt"),
     ("FastDoubleParser (in Jackson core)", ("com.fasterxml.jackson.core:jackson-core:2.18.12", "META-INF/FastDoubleParser-LICENSE")),
     ("FastDoubleParser's third-party parts: fast_double_parser (BSL-1.0), fast_float (MIT), bigint (BSD-2-Clause)",
      ("com.fasterxml.jackson.core:jackson-core:2.18.12", "META-INF/FastDoubleParser-ThirdParty-LICENSE")),
@@ -55,8 +77,12 @@ MIT_NOTICES = [
     ("JNA: licence choice", ("net.java.dev.jna:jna:5.13.0", "META-INF/LICENSE")),
 ]
 FULL_TEXTS = [
-    ("GNU General Public License, version 3 (Tab Cast, youtubedl-android, the uBlock and EasyList filter lists)", os.path.join(ROOT, "LICENSE")),
+    ("GNU General Public License, version 3 (Tab Cast, youtubedl-android, GNU Readline, GNU dbm, Mutagen, the uBlock "
+     "and EasyList filter lists)", os.path.join(ROOT, "LICENSE")),
     ("Apache License, version 2.0", os.path.join(TEXTS, "Apache-2.0.txt")),
+    ("Mozilla Public License, version 2.0 (the uniffi crates in the FCast SDK, Mozilla's CA certificate list in the "
+     "Python build; their source: https://crates.io/crates/uniffi and https://curl.se/docs/caextract.html)",
+     os.path.join(TEXTS, "MPL-2.0.txt")),
     ("CPython licence (PSF License Agreement, version 2, and Python's history)", os.path.join(TEXTS, "Python-3.12-LICENSE.txt")),
     ("The Unlicense (yt-dlp)", os.path.join(TEXTS, "Unlicense.txt")),
 ]
@@ -180,9 +206,8 @@ def page():
         "GNU General Public License, version 3 or later. They are also available under the Creative Commons "
         "Attribution-ShareAlike 3.0 Unported licence (" + inline("https://creativecommons.org/licenses/by-sa/3.0/") + ").</p>",
         "<h3>Rust crates in the FCast sender SDK</h3>",
-        "<p>The FCast sender SDK's core (<code>libfcast_sender_sdk.so</code>) is built from Rust crates under the MIT "
-        "and/or Apache-2.0 licences, copyright their authors; their list is in the SDK's source "
-        "(" + inline("https://gitlab.futo.org/videostreaming/fcast") + ").</p>",
+        "<p>The FCast sender SDK's core (<code>libfcast_sender_sdk.so</code>) is built from the Rust crates listed above, "
+        "copyright their authors. Those that offer Apache-2.0 are used under it; the notices of the others follow.</p>",
     ]
     for title, src in MIT_NOTICES:
         text = open(os.path.join(TEXTS, src), encoding="utf-8").read() if isinstance(src, str) else jar_file(*src)
