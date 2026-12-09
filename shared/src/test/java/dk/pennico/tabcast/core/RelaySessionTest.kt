@@ -52,6 +52,10 @@ class RelaySessionTest {
                 // Playlists the cast never named, as anyone could put them on a host where uploads are possible.
                 "/upload/x.m3u8" -> FakeHttp.Resp(200, "text/plain",
                     "#EXTM3U\n#EXTINF:1,\nhttp://localhost:${other.port}/mail/u/0/\n".toByteArray())
+                // A master playlist that writes its variants' addresses in a form a browser cleans up before asking.
+                "/odd/master.m3u8" -> FakeHttp.Resp(200, "application/vnd.apple.mpegurl",
+                    ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nhttp://localhost:${other.port}/hls/720p vidéo.m3u8\n" +
+                        "#EXT-X-STREAM-INF:BANDWIDTH=2000\nhttp://localhost:${other.port}/hls/a/../1080p.m3u8?t='x'\n").toByteArray())
                 "/upload/master.m3u8" -> FakeHttp.Resp(200, "text/plain",
                     "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nhttp://localhost:${other.port}/cdn/v.m3u8\n".toByteArray())
                 else -> FakeHttp.Resp(404, "text/plain", "nope".toByteArray())
@@ -61,7 +65,7 @@ class RelaySessionTest {
             seen += "other $path cookie=${h["cookie"]}"
             when {
                 // A playlist on another host that names yet another one (the same server under its address).
-                path.endsWith(".m3u8") -> FakeHttp.Resp(200, "application/vnd.apple.mpegurl",
+                path.substringBefore('?').endsWith(".m3u8") -> FakeHttp.Resp(200, "application/vnd.apple.mpegurl",
                     "#EXTM3U\n#EXTINF:10,\nhttp://127.0.0.1:${other.port}/cdn/seg1.ts\n#EXT-X-ENDLIST\n".toByteArray())
                 path.endsWith(".mpd") -> FakeHttp.Resp(200, "application/dash+xml",
                     "<MPD><Period><BaseURL>dash/</BaseURL><SegmentTemplate media=\"\$Number\$.m4s\"/></Period></MPD>".toByteArray())
@@ -230,6 +234,51 @@ class RelaySessionTest {
         assertTrue(s.isOwn("https://CDN.example/v/master.m3u8#x"))
         assertFalse(s.isOwn("https://cdn.example/v/other.m3u8"))
         assertFalse(s.isOwn("https://cdn.example/V/master.m3u8"))
+    }
+
+    @Test fun ownAddressesInTheFormABrowserSends() {
+        val s = RelayServer.Session("a", emptyMap(), { null })
+        s.seedCast("https://cdn.example/hls/720p vidéo.m3u8")
+        s.seedCast("https://cdn.example/hls/a/./b/../../1080p.m3u8?t='x' y")
+        s.seedCast("https://cdn.example/%7Euser/%2fkeep%3f.m3u8")
+        s.seedCast("https://cdn.example/dir\\list.m3u8")
+        // Spaces, characters outside ASCII and quotes arrive escaped, dot segments removed, unreserved escapes decoded.
+        assertTrue(s.isOwn("https://cdn.example/hls/720p%20vid%C3%A9o.m3u8"))
+        assertTrue(s.isOwn("https://cdn.example/hls/720p%20vid%c3%a9o.m3u8"))
+        assertTrue(s.isOwn("https://cdn.example/hls/1080p.m3u8?t=%27x%27%20y"))
+        assertTrue(s.isOwn("https://cdn.example/hls/%2E/1080p.m3u8?t=%27x%27%20y"))
+        assertTrue(s.isOwn("https://cdn.example/~user/%2Fkeep%3F.m3u8"))
+        assertTrue(s.isOwn("https://cdn.example/dir/list.m3u8"))
+        // An escaped '/' or '?' still means something else than the plain one, and the query stays apart from the path.
+        assertFalse(s.isOwn("https://cdn.example/~user//keep%3F.m3u8"))
+        assertFalse(s.isOwn("https://cdn.example/~user/%2Fkeep?.m3u8"))
+        assertFalse(s.isOwn("https://cdn.example/hls/1080p.m3u8?t=%27x%27%2520y"))
+        assertFalse(s.isOwn("https://cdn.example/hls/720p+vid%C3%A9o.m3u8"))
+        assertEquals("https://cdn.example/a%25b/%2541", RelayServer.ownKey("https://cdn.example/a%b/%2541"))
+    }
+
+    @Test fun variantAskedForInTheFormABrowserSendsKeepsTheCookies() {
+        val s = session()
+        val (code, master) = get(relay.url(hp, s, "$castBase/odd/master.m3u8"))
+        assertEquals(200, code)
+        val variants = String(master).lines().filter { it.startsWith("http") }
+        assertEquals(variants.toString(), 2, variants.size)
+        // The receiver asks for the variants the way a browser writes their addresses: escaped, without "..".
+        val asked = listOf(
+            variants[0].replace(" ", "%20").replace("é", "%C3%A9"),
+            variants[1].replace("/a/../", "/").replace("'", "%27"),
+        )
+        for (v in asked) {
+            val (c, list) = get(v)
+            assertEquals(v, 200, c)
+            // The variant is one of the cast's own, so the host its segments are on gets the browser's cookies.
+            val seg = String(list).lines().first { it.startsWith("http") }
+            assertEquals(200, get(seg).first)
+        }
+        assertTrue(seen.toString(), seen.contains("other /hls/720p%20vid%C3%A9o.m3u8 cookie=webmail=JAR-SECRET"))
+        assertTrue(seen.toString(), seen.contains("other /hls/1080p.m3u8?t=%27x%27 cookie=webmail=JAR-SECRET"))
+        assertEquals(seen.toString(), 2, seen.count { it == "other /cdn/seg1.ts cookie=bank=JAR-SECRET-2" })
+        assertTrue(seen.toString(), seen.none { it.contains("PAGE-SECRET") })
     }
 
     @Test fun movedDashManifestIsAskedForAgainAtItsNewAddress() {

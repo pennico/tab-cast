@@ -583,11 +583,56 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         /** At most this many own addresses per session. */
         private const val MAX_OWN = 4096
 
-        /** [u] as the client asks for it again: scheme and host part in lower case, no fragment. */
+        /**
+         * [u] in the one form it has however a client writes it when asking for it again: scheme and host part in lower
+         * case, no fragment, and the path and query as a browser-based receiver sends them. A space, a character outside
+         * ASCII, a quote and the like are percent-encoded (UTF-8), an escaped letter, digit or "-._~" is decoded, the
+         * hex digits of the other escapes are in upper case, a backslash in the path is a '/', and "." and ".."
+         * segments are removed. An escaped '/', '?', '&', '=' and the like stays escaped: it means something else.
+         */
         internal fun ownKey(u: String): String {
             val o = Urls.origin(u)
-            return o.lowercase() + Urls.stripFragment(u.substring(o.length))
+            val rest = Urls.stripFragment(u.substring(o.length))
+            val q = rest.indexOf('?')
+            val path = canonicalPart(if (q < 0) rest else rest.substring(0, q), inPath = true)
+            val query = if (q < 0) "" else "?" + canonicalPart(rest.substring(q + 1), inPath = false)
+            return o.lowercase() + Urls.normalizePath(path.ifEmpty { "/" }) + query
         }
+
+        /** Characters that keep their meaning in a path or query and stay as they are (their escapes stay escaped). */
+        private const val KEPT_CHARS = "/?:@!$&()*+,;="
+
+        private fun canonicalPart(s: String, inPath: Boolean): String {
+            val sb = StringBuilder(s.length + 8)
+            var i = 0
+            while (i < s.length) {
+                val c = s[i]
+                when {
+                    c == '%' && i + 2 < s.length && s[i + 1].isHex() && s[i + 2].isHex() -> {
+                        val b = s.substring(i + 1, i + 3).toInt(16)
+                        val d = b.toChar()
+                        if (b < 0x80 && (d.isAsciiLetterOrDigit() || d in "-._~")) sb.append(d)
+                        else sb.append('%').append(s.substring(i + 1, i + 3).uppercase())
+                        i += 3
+                        continue
+                    }
+                    c == '\\' && inPath -> sb.append('/')
+                    c.isAsciiLetterOrDigit() || c in "-._~" || c in KEPT_CHARS -> sb.append(c)
+                    else -> {
+                        // Everything else, a lone '%' included, as UTF-8 escapes (a surrogate pair is one character).
+                        val end = if (c.isHighSurrogate() && i + 1 < s.length && s[i + 1].isLowSurrogate()) i + 2 else i + 1
+                        for (byte in s.substring(i, end).toByteArray(Charsets.UTF_8))
+                            sb.append('%').append(HEX[(byte.toInt() shr 4) and 15]).append(HEX[byte.toInt() and 15])
+                        i = end
+                        continue
+                    }
+                }
+                i++
+            }
+            return sb.toString()
+        }
+
+        private const val HEX = "0123456789ABCDEF"
 
         private const val USERINFO_CHARS = "-._~!$&'()*+,;=:%"
 
