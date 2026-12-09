@@ -3,7 +3,8 @@
 // iPhone (390x844, light and dark) and a Mac (1280x800) show it: unpaired, paired with a page, banners, the
 // bookmarklet's "Open … on the TV?" page, a film from the tablet (Sound/Subtitles, an unplayable track greyed out),
 // a mirrored screen and the "This TV" card. Checks what each state must show and prints FAIL lines (exit 1).
-// Output: out/remote-*.png. Usage: node remote-shot.mjs (see setup.sh)
+// Output: out/remote-*.png. Usage: ./run.sh --remote-shot (after setup.sh), or node remote-shot.mjs. Uses
+// out/start-full-dark-1024x768.png from shot.mjs as the page picture when it is there, else a grey one.
 import { chromium } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';

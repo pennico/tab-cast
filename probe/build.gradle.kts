@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Tab Cast probe (0.2 "Cast this tab", step 1): a small separate debug app that measures on the Tab S2 what the
 // mirroring PoC can build on (PixelCopy, C colour conversion, MediaCodec ByteBuffer encode, VirtualDisplay paths,
 // MediaProjection + playback audio capture). Separate package, so it installs next to Tab Cast 0.1.x and changes

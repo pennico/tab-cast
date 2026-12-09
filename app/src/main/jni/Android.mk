@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # libtcmirror.so (0.5.0 "Mirror screen") = the shared C colour conversion (native/yuv.c) + its JNI glue.
 LOCAL_PATH := $(call my-dir)
 NATIVE := $(LOCAL_PATH)/../../../../native

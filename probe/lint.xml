@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Silenced on purpose (same reasons as app/lint.xml): pinned versions, target 34 like the app, ARM-only tablet. -->
 <lint>
     <issue id="GradleDependency" severity="ignore" />

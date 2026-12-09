@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Installs a built Mac app into ~/Applications as the only copy macOS knows about (`make install`).
 #
 #   tools/mac-install.sh build/Quire.app            copy to ~/Applications, then forget every other copy

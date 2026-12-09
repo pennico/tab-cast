@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # libtcprobe.so = the shared C colour conversion (native/yuv.c) + the probe's JNI glue.
 LOCAL_PATH := $(call my-dir)
 NATIVE := $(LOCAL_PATH)/../../../../native

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // "Cast this tab" wire format and both ends of the connection (tablet sender, TV receiver), pure Kotlin/JVM so it is
 // tested on the JVM end to end (LinkTest). Used by :app (sender) and :tv (receiver).
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget

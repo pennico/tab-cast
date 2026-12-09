@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Code both Tab Cast apps use: the tablet (:app) and Tab Cast TV (:tv). Media catching (core/, web/WebCatcher,
 // AdBlock, assets/inject.js, blocklist, site rules) and the app log. Pure Kotlin core is unit-tested here.
 plugins {
