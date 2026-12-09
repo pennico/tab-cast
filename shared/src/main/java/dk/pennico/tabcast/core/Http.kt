@@ -20,6 +20,10 @@ object Http {
      * Opens [url0], following up to 8 redirects by hand. [beforeHop] is called with each URL (the first one and every
      * redirect target) before anything is sent to it; it may throw to stop the fetch there. A redirect to anything but
      * http or https (ftp:, file:, jar:) ends the fetch with an IOException.
+     *
+     * Credential headers of the page ([isCredential]: Authorization, X-…-Token and the like) go only to the hops
+     * [credentialsGo] allows; by default to those with the same scheme, host and port as [url0], as a browser drops
+     * Authorization on a redirect to another origin.
      */
     fun open(
         url0: String,
@@ -30,8 +34,10 @@ object Http {
         connectTimeout: Int = 15_000,
         readTimeout: Int = 30_000,
         beforeHop: ((String) -> Unit)? = null,
+        credentialsGo: ((String) -> Boolean)? = null,
     ): Fetched {
         var url = url0
+        val origin0 = origin(url0)
         val staticCookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
         for (hop in 0 until 8) {
             if (!Urls.isHttp(url)) throw IOException("not a web address: ${Urls.scheme(url).ifEmpty { "relative" }}")
@@ -42,9 +48,11 @@ object Http {
             conn.readTimeout = readTimeout
             conn.requestMethod = method
             conn.useCaches = false
+            val creds = credentialsGo?.invoke(url) ?: (origin0 != null && origin(url) == origin0)
             for ((k, v) in headers) {
                 val lk = k.lowercase()
                 if (lk in skip || lk.startsWith("sec-fetch-") || lk.startsWith("proxy-") || lk.startsWith("if-") || lk.startsWith(":")) continue
+                if (!creds && isCredential(lk)) continue
                 conn.setRequestProperty(k, v)
             }
             val cookie = cookies(url)?.takeIf { it.isNotBlank() } ?: staticCookie
@@ -65,6 +73,19 @@ object Http {
         }
         throw IOException("too many redirects")
     }
+
+    /** A header that proves who the user is: Authorization, or an X- header naming a token, key, session or secret. */
+    fun isCredential(name: String): Boolean {
+        val lk = name.lowercase()
+        return lk == "authorization" || (lk.startsWith("x-") &&
+            listOf("token", "auth", "key", "session", "secret", "csrf", "xsrf").any { it in lk })
+    }
+
+    /** scheme://host:port of a web address (default port filled in), or null when it doesn't parse. */
+    private fun origin(u: String): String? = try {
+        val x = URL(u)
+        "${x.protocol.lowercase()}://${x.host.lowercase()}:${if (x.port < 0) x.defaultPort else x.port}"
+    } catch (e: Exception) { null }
 
     fun body(f: Fetched): InputStream? = try {
         if (f.code >= 400) f.conn.errorStream else f.conn.inputStream

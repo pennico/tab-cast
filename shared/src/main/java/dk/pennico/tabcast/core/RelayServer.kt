@@ -366,7 +366,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
                 own = own && s.cookiesGo(u)
             }
             first = false
-        })
+        }, credentialsGo = { u -> s.cookiesGo(u) })
         return Fetch(f, own)
     }
 

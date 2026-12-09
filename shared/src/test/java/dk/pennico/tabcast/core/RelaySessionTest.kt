@@ -28,6 +28,8 @@ import kotlin.concurrent.thread
 class RelaySessionTest {
     private val seen = CopyOnWriteArrayList<String>()
     private val jarAsked = CopyOnWriteArrayList<String>()
+    /** The credential headers each server received: "<server> <path> auth=… token=…". */
+    private val creds = CopyOnWriteArrayList<String>()
     private lateinit var cast: FakeHttp
     private lateinit var other: FakeHttp
     private lateinit var relay: RelayServer
@@ -35,6 +37,7 @@ class RelaySessionTest {
     @Before fun setUp() {
         cast = FakeHttp { _, path, h ->
             seen += "cast $path cookie=${h["cookie"]}"
+            creds += "cast $path auth=${h["authorization"]} token=${h["x-auth-token"]}"
             when (path) {
                 "/master.m3u8" -> FakeHttp.Resp(200, "application/vnd.apple.mpegurl",
                     "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nmedia.m3u8\n".toByteArray())
@@ -63,6 +66,7 @@ class RelaySessionTest {
         }
         other = FakeHttp { _, path, h ->
             seen += "other $path cookie=${h["cookie"]}"
+            creds += "other $path auth=${h["authorization"]} token=${h["x-auth-token"]}"
             when {
                 // A playlist on another host that names yet another one (the same server under its address).
                 path.substringBefore('?').endsWith(".m3u8") -> FakeHttp.Resp(200, "application/vnd.apple.mpegurl",
@@ -82,10 +86,10 @@ class RelaySessionTest {
     private val hp get() = "127.0.0.1:${relay.port}"
 
     /** A session opened as the tablet opens one: the page's headers (with its own Cookie) and the browser's cookie jar. */
-    private fun session(): RelayServer.Session {
+    private fun session(extra: Map<String, String> = emptyMap()): RelayServer.Session {
         val jar = mapOf("localhost:${other.port}" to "webmail=JAR-SECRET", "127.0.0.1:${cast.port}" to "player=CAST-OK",
             "127.0.0.1:${other.port}" to "bank=JAR-SECRET-2")
-        return relay.open(mapOf("Referer" to "https://video.example/watch", "Cookie" to "page_login=PAGE-SECRET")) { u ->
+        return relay.open(mapOf("Referer" to "https://video.example/watch", "Cookie" to "page_login=PAGE-SECRET") + extra) { u ->
             jarAsked += u
             jar[URL(u).authority]
         }
@@ -150,6 +154,30 @@ class RelaySessionTest {
         assertTrue(jarAsked.toString(), jarAsked.none { it.contains(":${other.port}") })
         assertEquals(403, get(forged(s, "http://localhost:${other.port}/cdn/film.mp4")).first)
         assertEquals(1, seen.count { it.startsWith("other /cdn/film.mp4") })
+    }
+
+    /** The page's Authorization and token headers go where its cookies go, never to a host the cast didn't name. */
+    @Test fun credentialHeadersStayWithTheCast() {
+        val s = session(mapOf("Authorization" to "Bearer PAGE-TOKEN", "X-Auth-Token" to "T0K"))
+        assertEquals(200, get(relay.url(hp, s, "$castBase/away.mp4")).first)
+        assertTrue(creds.toString(), creds.contains("cast /away.mp4 auth=Bearer PAGE-TOKEN token=T0K"))
+        assertTrue(creds.toString(), creds.contains("other /cdn/film.mp4 auth=null token=null"))
+        // A playlist on the cast's host that the cast never named: the hosts it names get no credentials either.
+        val (code, list) = get(forged(s, "$castBase/upload/x.m3u8"))
+        assertEquals(200, code)
+        assertEquals(200, get(String(list).lines().first { it.startsWith("http") }).first)
+        assertTrue(creds.toString(), creds.contains("other /mail/u/0/ auth=null token=null"))
+        assertTrue(creds.toString(), creds.none { it.startsWith("other") && (it.contains("PAGE-TOKEN") || it.contains("T0K")) })
+    }
+
+    /** Outside the relay (probing a candidate), a redirect to another origin drops them as a browser does. */
+    @Test fun probeRedirectToAnotherOriginDropsCredentials() {
+        val f = Http.open("$castBase/away.mp4", mapOf("Authorization" to "Bearer PAGE-TOKEN", "X-Auth-Token" to "T0K"))
+        assertEquals(200, f.code)
+        f.conn.disconnect()
+        assertTrue(creds.toString(), creds.contains("cast /away.mp4 auth=Bearer PAGE-TOKEN token=T0K"))
+        assertTrue(creds.toString(), creds.contains("other /cdn/film.mp4 auth=null token=null"))
+        assertTrue(Http.isCredential("X-Api-Key") && Http.isCredential("authorization") && !Http.isCredential("Referer"))
     }
 
     @Test fun playlistBehindARedirectGivesItsHostsNoCookies() {
