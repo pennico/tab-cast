@@ -11,7 +11,8 @@ package dk.pennico.tabcast.mirror
  * while the software one may never produce a frame on a given tablet (one reference tablet's software VP8 fails at
  * its first input), so mirroring no longer steps down because of losses alone. It steps down only to a level that has
  * already produced frames in this session, and only after [giveUpLosses] losses within [windowMs]; with no such
- * level it stops.
+ * level it stops. Levels are only ever left towards more modest ones, so a session that started on hardware never
+ * has a lower level with frames: in practice it stays on hardware and stops, it never falls back to software.
  *
  * At the start (before [made]) a level this tablet has no encoder for is skipped ([absent]), so a tablet without a
  * hardware VP8 encoder uses the software one. An encoder that exists but can't be made now (another app holds the video

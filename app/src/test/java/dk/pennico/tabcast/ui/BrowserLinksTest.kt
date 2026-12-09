@@ -294,4 +294,19 @@ class BrowserLinksTest {
             dk.pennico.tabcast.cast.CastManager.stop()
         }
     }
+
+    /** Links whose address isn't a plain web one but that still lead into Tab Cast are refused, not asked about. */
+    @Test fun aTappedLinkIntoTabCastWithoutAWebAddressIsRefused() {
+        // "http:" without "//" is no web address to load here, yet it resolves to "Cast to TV"; the market link names
+        // Tab Cast's package.
+        for (l in listOf("intent:media.example/film.mp4#Intent;scheme=http;type=video/mp4;end",
+                "intent://x/#Intent;scheme=market;package=dk.pennico.tabcast;S.url=javascript:1;end")) {
+            val a = open("https://shop.example/").get()
+            val web = webOf(a)
+            assertTrue(l, shadowOf(web).webViewClient.shouldOverrideUrlLoading(web, req(l, main = true, gesture = true)))
+            assertEquals(l, 0, showing())
+            assertNull(l, shadowOf(a).nextStartedActivity)
+            ShadowDialog.reset()
+        }
+    }
 }
