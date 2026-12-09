@@ -37,10 +37,18 @@ import java.util.concurrent.atomic.AtomicLong
  * cookie store might read another host out of it. Addresses on the local network (loopback, link-local, private,
  * carrier NAT) are refused too, unless the stream itself is on one.
  *
+ * Connections: an address that asked for a live session (the TV) is limited only by [MAX_CONNECTIONS]. Addresses
+ * that never did share [MAX_STRANGERS] connections, at most [MAX_PER_STRANGER] per device (an IPv4 address, an IPv6
+ * /64, all IPv6 link-local addresses together), so another device on the Wi-Fi can't take the TV's places; and their
+ * connection ends after a request for an unknown session, so it can't be held open with such requests.
+ *
  * Cookies go only to the cast's own hosts: the browser's cookies to the page's and the stream's host and to the
- * hosts named by a playlist that came from one of those; the page's own Cookie header only to the page's and the
- * stream's host. A redirect to another host gets no cookies. A session ends after [idleLimitMs] without requests
- * (a transfer still running counts as activity).
+ * hosts named by one of the cast's own playlists; the page's own Cookie header only to the page's and the stream's
+ * host. A playlist is the cast's own when its exact address is: the stream's address, or one that an own master
+ * playlist or DASH manifest names. Any other path on those hosts (anyone holding the relay URL may ask for one) is
+ * fetched, but the hosts its playlist names get no cookies. A redirect to another host gets no cookies, except a
+ * redirect of an own address within the same site (http to https, another port, or from www.site to cdn.site).
+ * A session ends after [idleLimitMs] without requests (a transfer still running counts as activity).
  * Pure JVM (no Android imports) so it is unit-tested on the build server.
  */
 class RelayServer(private val log: (String) -> Unit = {}) {
@@ -63,6 +71,12 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         private val allowed: MutableSet<String> = ConcurrentHashMap.newKeySet()
         /** "host:port" of the hosts that may get the browser's cookies: the cast's own (a subset of [allowed]). */
         private val withCookies: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        /**
+         * Exact addresses (see [ownKey]) of the cast's own playlists and manifests: the stream's address and what its
+         * own master playlists and DASH manifests name. Only a playlist fetched from one of these gives the hosts it
+         * names the browser's cookies, so a path an attacker picks on a cookie host never does.
+         */
+        private val own: MutableSet<String> = ConcurrentHashMap.newKeySet()
         private val staticCookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
         internal val upstreamHeaders: Map<String, String> = headers.filterKeys { !it.equals("Cookie", true) }
         private val pageHost: String? = (header("Referer") ?: header("Origin"))?.takeIf { Urls.isHttp(it) }?.let { Urls.host(it) }
@@ -94,9 +108,33 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         /** Whether [url] is on one of the cast's own hosts, which may get cookies. */
         internal fun cookiesGo(url: String): Boolean = plainAuthority(url) && endpoint(url) in withCookies
 
+        /** Whether [url] is exactly one of the cast's own playlist or manifest addresses. */
+        internal fun isOwn(url: String): Boolean = ownKey(url) in own
+
+        /** [url] is one of the cast's own addresses from now on (a bounded number: a live stream refreshes for hours). */
+        internal fun addOwn(url: String) {
+            if (own.size < MAX_OWN) own += ownKey(url)
+        }
+
         internal fun seedCast(url: String) {
             allow(url, cookies = true)
+            addOwn(url)
             if (castHost == null) castHost = Urls.host(url)
+        }
+
+        /**
+         * Whether [url]'s host belongs to the same site as the stream or the page: the same host (any scheme or port),
+         * or a subdomain of the stream's or the page's host with a leading "www." removed (www.site.example ->
+         * cdn.site.example). Never a subdomain of a single label or of an IP address.
+         */
+        internal fun sameSite(url: String): Boolean {
+            val h = Urls.host(url)
+            if (h.isEmpty()) return false
+            return listOfNotNull(castHost, pageHost).any { base ->
+                if (h == base) return@any true
+                val b = base.removePrefix("www.")
+                '.' in b && !b.startsWith("[") && !b.all { it.isDigit() || it == '.' } && Urls.hostMatches(h, b)
+            }
         }
 
         /** Without a request running, the last one started or ended more than [limit] ms before [now]. */
@@ -119,8 +157,13 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     private val pool = ThreadPoolExecutor(0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, SynchronousQueue()) { r ->
         Thread(r, "relay").apply { isDaemon = true }
     }
-    /** Open connections per remote address, so one device can't take every connection thread. */
-    private val perAddress = ConcurrentHashMap<InetAddress, Int>()
+    /** Open connections of addresses not in [known], per device ([deviceGroup]) and all together. */
+    private val perStranger = ConcurrentHashMap<String, Int>()
+    private val strangers = AtomicInteger()
+    /** Addresses that asked for a live session: the TVs casts went to. */
+    private val known: MutableSet<InetAddress> = ConcurrentHashMap.newKeySet()
+    /** Connections open now from addresses that never asked for a live session. */
+    internal val strangerConnections: Int get() = strangers.get()
     private val watchdog = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "relay-deadline").apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
 
@@ -158,6 +201,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         try { server?.close() } catch (_: IOException) {}
         server = null
         sessions.clear()
+        known.clear()
     }
 
     fun open(headers: Map<String, String>, masterFilter: ((String) -> String)? = null, onlyManifest: Boolean = false,
@@ -185,22 +229,28 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         while (!ss.isClosed) {
             val s = try { ss.accept() } catch (e: IOException) { break }
             val from = s.inetAddress
-            if (perAddress.merge(from, 1, Int::plus)!! > MAX_PER_ADDRESS) {
-                // This device already has its share of the connections: refuse this one.
-                release(from)
-                busy(s)
-                continue
+            val group = if (from in known) null else deviceGroup(from)
+            if (group != null) {
+                val mine = perStranger.merge(group, 1, Int::plus)!!
+                if (strangers.incrementAndGet() > MAX_STRANGERS || mine > MAX_PER_STRANGER) {
+                    // Devices that never asked for a live session have their share: refuse this one.
+                    release(group)
+                    busy(s)
+                    continue
+                }
             }
-            try { pool.execute { try { handle(s) } finally { release(from) } } } catch (e: RejectedExecutionException) {
+            try { pool.execute { try { handle(s, from) } finally { release(group) } } } catch (e: RejectedExecutionException) {
                 // All connection threads are busy: refuse this one instead of starting more.
-                release(from)
+                release(group)
                 busy(s)
             }
         }
     }
 
-    private fun release(from: InetAddress) {
-        perAddress.compute(from) { _, n -> if (n == null || n <= 1) null else n - 1 }
+    private fun release(group: String?) {
+        if (group == null) return
+        perStranger.compute(group) { _, n -> if (n == null || n <= 1) null else n - 1 }
+        strangers.decrementAndGet()
     }
 
     private fun busy(s: Socket) {
@@ -210,7 +260,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
 
     private class Request(val method: String, val target: String, val headers: Map<String, String>)
 
-    private fun handle(sock: Socket) {
+    private fun handle(sock: Socket, from: InetAddress) {
         try {
             sock.tcpNoDelay = true
             val input = BufferedInputStream(sock.getInputStream(), 8192)
@@ -225,7 +275,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
                 val timer = watchdog.schedule({ try { sock.close() } catch (_: IOException) {} }, headDeadlineMs, TimeUnit.MILLISECONDS)
                 val req = try { readRequest(input) } finally { timer.cancel(false) } ?: break
                 requests.incrementAndGet()
-                val keep = try { serve(req, out) } catch (e: IOException) {
+                val keep = try { serve(req, out, from) } catch (e: IOException) {
                     lastError = "${e.javaClass.simpleName}: ${e.message}"
                     false
                 } catch (e: RuntimeException) {
@@ -296,15 +346,29 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         return keep
     }
 
+    /** A fetch, and whether it is one of the cast's own: it started at an own address and every hop had cookies. */
+    private class Fetch(val f: Http.Fetched, val own: Boolean)
+
     /**
      * Fetches [upstream] for [s]. Redirects of an allowed fetch are followed when their address is plain and passes
-     * the local-network check; they get cookies only on the cast's own hosts and don't join the cast.
+     * the local-network check; they get cookies only on the cast's own hosts and don't join the cast, except a
+     * redirect of one of the cast's own addresses within the same site ([Session.sameSite]): that host joins the
+     * cast with cookies (http to https on the stream's host, the site's own CDN host).
      */
-    private fun fetch(upstream: String, s: Session, method: String, range: String?): Http.Fetched =
-        Http.open(upstream, s.upstreamHeaders, { u -> s.cookieFor(u) }, method, range, beforeHop = { u ->
+    private fun fetch(upstream: String, s: Session, method: String, range: String?): Fetch {
+        var own = s.isOwn(upstream) && s.cookiesGo(upstream)
+        var first = true
+        val f = Http.open(upstream, s.upstreamHeaders, { u -> s.cookieFor(u) }, method, range, beforeHop = { u ->
             if (!plainAuthority(u)) throw Refused("${Urls.host(u)} (the address's host part isn't plain)")
             checkAddress(s, u)
+            if (!first) {
+                if (own && s.sameSite(u)) s.allow(u, cookies = true)
+                own = own && s.cookiesGo(u)
+            }
+            first = false
         })
+        return Fetch(f, own)
+    }
 
     /**
      * Refuses [url] when its host resolves to a local-network address and the cast itself is not on one. Only a
@@ -331,20 +395,25 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         return s
     }
 
-    private fun serve(req: Request, out: OutputStream): Boolean {
+    private fun serve(req: Request, out: OutputStream, from: InetAddress): Boolean {
+        // Only a device that asked for a live session keeps its connection open after an answer that serves nothing.
+        val keep = from in known
         if (req.method == "OPTIONS") {
-            writeHead(out, 204, listOf(
+            val h = mutableListOf(
                 "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
                 "Access-Control-Allow-Headers" to (req.headers["access-control-request-headers"] ?: "*"),
                 "Access-Control-Max-Age" to "86400",
                 "Content-Length" to "0",
-            ))
-            return true
+            )
+            if (!keep) h += "Connection" to "close"
+            writeHead(out, 204, h)
+            return keep
         }
-        if (req.method != "GET" && req.method != "HEAD") return simple(out, 405, "method not allowed")
-        val parsed = parseTarget(req.target) ?: return simple(out, 404, "not found")
+        if (req.method != "GET" && req.method != "HEAD") return simple(out, 405, "method not allowed", keep)
+        val parsed = parseTarget(req.target) ?: return simple(out, 404, "not found", keep = false)
         val (sid, upstream) = parsed
-        val s = live(sid) ?: return simple(out, 404, "unknown or closed session")
+        val s = live(sid) ?: return simple(out, 404, "unknown or closed session", keep = false)
+        known += from // it knew a live session's random id: the TV the cast went to
         s.active.incrementAndGet()
         try {
             return serveUpstream(req, out, s, sid, upstream)
@@ -363,7 +432,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         s.hits.incrementAndGet()
         val hostPort = req.headers["host"] ?: "127.0.0.1:$port"
 
-        val f = try { fetch(upstream, s, req.method, req.headers["range"]) } catch (e: Refused) {
+        val fetched = try { fetch(upstream, s, req.method, req.headers["range"]) } catch (e: Refused) {
             log("relay: refused ${e.message}")
             return simple(out, 403, "not part of this cast")
         } catch (e: IOException) {
@@ -371,6 +440,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
             log("relay: $lastError")
             return simple(out, 502, "upstream error: ${e.message}", keep = false)
         }
+        val f = fetched.f
         val conn = f.conn
         try {
             val ct = conn.contentType
@@ -395,18 +465,23 @@ class RelayServer(private val log: (String) -> Unit = {}) {
             if (manifest != null) {
                 if (manifest == Kind.DASH && f.finalUrl != upstream) {
                     // Let the client re-request from the final location so relative references resolve there: the
-                    // manifest's new host is part of the cast from now on (with cookies only if it already had them).
+                    // manifest's new host is part of the cast from now on (with cookies only if it already had them),
+                    // and the new address is the cast's own when the old one was.
                     s.allow(f.finalUrl, cookies = false)
+                    if (fetched.own) s.addOwn(f.finalUrl)
                     writeHead(out, 302, listOf("Location" to relayUrl(hostPort, sid, f.finalUrl), "Content-Length" to "0"))
                     return true
                 }
                 var text = String(readAll(body, 16 shl 20), Charsets.UTF_8)
                 val filter = s.masterFilter
                 if (manifest == Kind.HLS && filter != null && HlsFilter.isMaster(text)) text = filter(text)
-                // The playlist's hosts are part of the cast; they get cookies only if the playlist came from a host that does.
-                val own = s.cookiesGo(f.finalUrl)
+                // The playlist's hosts are part of the cast; they get cookies only if it is one of the cast's own
+                // playlists. What an own master playlist or manifest names (variants, renditions) is the cast's own too.
+                val own = fetched.own
+                val namesPlaylists = manifest == Kind.DASH || HlsFilter.isMaster(text) || !text.contains("#EXTINF")
                 val map = if (s.onlyManifest) { abs: String -> abs } else { abs: String ->
                     s.allow(abs, cookies = own)
+                    if (own && namesPlaylists) s.addOwn(abs)
                     relayUrl(hostPort, sid, abs)
                 }
                 val rewritten = if (manifest == Kind.HLS) ManifestRewriter.rewriteHls(text, f.finalUrl, map)
@@ -448,9 +523,25 @@ class RelayServer(private val log: (String) -> Unit = {}) {
 
     companion object {
         /** Connections served at once; more are refused. */
-        internal const val MAX_CONNECTIONS = 16
-        /** Connections one remote address may hold at once (a browser opens at most 6 to one server). */
-        internal const val MAX_PER_ADDRESS = 8
+        internal const val MAX_CONNECTIONS = 24
+        /** Connections that addresses which never asked for a live session hold at once, all together. */
+        internal const val MAX_STRANGERS = 8
+        /** Connections one such device may hold at once (a browser opens at most 6 to one server). */
+        internal const val MAX_PER_STRANGER = 6
+
+        /**
+         * The device [a] counts as for the connection limits: an IPv4 address itself, an IPv6 address by its /64
+         * (one device can take any number of addresses in it), every IPv6 link-local address as one.
+         */
+        internal fun deviceGroup(a: InetAddress): String {
+            val b = a.address
+            if (a !is Inet6Address) return a.hostAddress ?: b.joinToString(".") { (it.toInt() and 0xff).toString() }
+            if (a.isLinkLocalAddress) return "fe80::/10"
+            if ((0 until 10).all { b[it].toInt() == 0 } && b[10].toInt() == -1 && b[11].toInt() == -1) {
+                return (12 until 16).joinToString(".") { (b[it].toInt() and 0xff).toString() } // IPv4-mapped
+            }
+            return (0 until 8 step 2).joinToString(":") { Integer.toHexString(((b[it].toInt() and 0xff) shl 8) or (b[it + 1].toInt() and 0xff)) } + "::/64"
+        }
         private const val MAX_HEADERS = 100
         private const val MAX_HEAD = 32 shl 10
         private val BUSY = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -488,6 +579,15 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         }
 
         private fun bare(host: String) = host.removePrefix("[").removeSuffix("]")
+
+        /** At most this many own addresses per session. */
+        private const val MAX_OWN = 4096
+
+        /** [u] as the client asks for it again: scheme and host part in lower case, no fragment. */
+        internal fun ownKey(u: String): String {
+            val o = Urls.origin(u)
+            return o.lowercase() + Urls.stripFragment(u.substring(o.length))
+        }
 
         private const val USERINFO_CHARS = "-._~!$&'()*+,;=:%"
 

@@ -4,6 +4,7 @@ package dk.pennico.tabcast.core
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -46,6 +47,13 @@ class RelaySessionTest {
                 "/bent.mp4" -> FakeHttp.Resp(302, "text/plain", ByteArray(0),
                     mapOf("Location" to "http://localhost:${other.port}\\@127.0.0.1:${cast.port}/seg0.ts"))
                 "/ftp.mp4" -> FakeHttp.Resp(302, "text/plain", ByteArray(0), mapOf("Location" to "ftp://ftp.example/film.mp4"))
+                // The same host on another port (as http -> https would be).
+                "/hop.m3u8" -> FakeHttp.Resp(302, "text/plain", ByteArray(0), mapOf("Location" to "http://127.0.0.1:${other.port}/cdn/list.m3u8"))
+                // Playlists the cast never named, as anyone could put them on a host where uploads are possible.
+                "/upload/x.m3u8" -> FakeHttp.Resp(200, "text/plain",
+                    "#EXTM3U\n#EXTINF:1,\nhttp://localhost:${other.port}/mail/u/0/\n".toByteArray())
+                "/upload/master.m3u8" -> FakeHttp.Resp(200, "text/plain",
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nhttp://localhost:${other.port}/cdn/v.m3u8\n".toByteArray())
                 else -> FakeHttp.Resp(404, "text/plain", "nope".toByteArray())
             }
         }
@@ -151,6 +159,77 @@ class RelaySessionTest {
         assertEquals(200, get(seg).first)
         assertTrue(seen.toString(), seen.contains("other /cdn/seg1.ts cookie=null"))
         assertTrue(jarAsked.toString(), jarAsked.none { it.contains(":${other.port}") })
+    }
+
+    @Test fun playlistOnTheCastHostThatTheCastNeverNamedGivesNoCookies() {
+        val s = session()
+        assertEquals(200, get(relay.url(hp, s, "$castBase/master.m3u8")).first)
+        // Anyone holding the relay URL may ask for another path on the stream's host. A playlist there names another
+        // host: that host is fetched, but it doesn't get the browser's cookies.
+        val (code, list) = get(forged(s, "$castBase/upload/x.m3u8"))
+        assertEquals(200, code)
+        val named = String(list).lines().first { it.startsWith("http") }
+        assertTrue(named, named.contains("/http/localhost:${other.port}/mail/u/0/"))
+        assertEquals(200, get(named).first)
+        assertTrue(seen.toString(), seen.contains("other /mail/u/0/ cookie=null"))
+        // Nor does a master playlist there make the playlists it names the cast's own.
+        val variant = String(get(forged(s, "$castBase/upload/master.m3u8")).second).lines().first { it.startsWith("http") }
+        val seg = String(get(variant).second).lines().first { it.startsWith("http") }
+        assertEquals(200, get(seg).first)
+        assertTrue(seen.toString(), seen.contains("other /cdn/v.m3u8 cookie=null"))
+        assertTrue(seen.toString(), seen.contains("other /cdn/seg1.ts cookie=null"))
+        assertTrue(jarAsked.toString(), jarAsked.none { it.contains(":${other.port}") })
+    }
+
+    @Test fun redirectOfTheStreamToItsOwnHostKeepsTheCookies() {
+        val s = session()
+        val (code, list) = get(relay.url(hp, s, "$castBase/hop.m3u8"))
+        assertEquals(200, code)
+        // The stream's address moves to the same host on another port: cookies go along, and to what its playlist names.
+        assertTrue(seen.toString(), seen.contains("other /cdn/list.m3u8 cookie=bank=JAR-SECRET-2"))
+        val seg = String(list).lines().first { it.startsWith("http") }
+        assertEquals(200, get(seg).first)
+        assertTrue(seen.toString(), seen.contains("other /cdn/seg1.ts cookie=bank=JAR-SECRET-2"))
+    }
+
+    @Test fun redirectOfAnotherPathOnTheStreamHostGetsNoCookies() {
+        val s = session()
+        assertEquals(200, get(relay.url(hp, s, "$castBase/seg0.ts")).first)
+        // The same redirect, but from a path the cast never named: followed without cookies, and its playlist's hosts
+        // get none either.
+        val (code, list) = get(forged(s, "$castBase/hop.m3u8"))
+        assertEquals(200, code)
+        assertTrue(seen.toString(), seen.contains("other /cdn/list.m3u8 cookie=null"))
+        assertEquals(200, get(String(list).lines().first { it.startsWith("http") }).first)
+        assertTrue(seen.toString(), seen.contains("other /cdn/seg1.ts cookie=null"))
+        assertTrue(jarAsked.toString(), jarAsked.none { it.contains(":${other.port}") })
+    }
+
+    @Test fun sameSite() {
+        val s = RelayServer.Session("a", mapOf("Referer" to "https://www.site.example/watch"), { null })
+        s.seedCast("https://media.other.example/api/stream/42.m3u8")
+        for (u in listOf("https://cdn.site.example/hls/42/master.m3u8", "https://site.example/a", "http://www.site.example:8080/a",
+                "https://a.b.site.example/", "http://media.other.example/b", "https://x.media.other.example/c"))
+            assertTrue(u, s.sameSite(u))
+        for (u in listOf("https://cdn.other.example/a", "https://notsite.example/", "https://site.example.evil.example/",
+                "https://evil.example/", "https://example/"))
+            assertFalse(u, s.sameSite(u))
+        // A single label or an IP address has no subdomains of its own.
+        val t = RelayServer.Session("b", mapOf("Referer" to "http://www.localhost/"), { null })
+        t.seedCast("http://192.0.2.1/x.m3u8")
+        assertTrue(t.sameSite("https://192.0.2.1:8443/y"))
+        assertTrue(t.sameSite("https://www.localhost/y"))
+        assertFalse(t.sameSite("http://a.192.0.2.1/"))
+        assertFalse(t.sameSite("http://cdn.localhost/"))
+    }
+
+    @Test fun ownAddresses() {
+        assertEquals("https://cdn.example/a/B.m3u8?X=1", RelayServer.ownKey("HTTPS://CDN.Example/a/B.m3u8?X=1#t"))
+        val s = RelayServer.Session("a", emptyMap(), { null })
+        s.seedCast("https://cdn.example/v/master.m3u8")
+        assertTrue(s.isOwn("https://CDN.example/v/master.m3u8#x"))
+        assertFalse(s.isOwn("https://cdn.example/v/other.m3u8"))
+        assertFalse(s.isOwn("https://cdn.example/V/master.m3u8"))
     }
 
     @Test fun movedDashManifestIsAskedForAgainAtItsNewAddress() {
@@ -392,37 +471,96 @@ class RelaySessionTest {
         return try { String(sock.getInputStream().readBytes(), Charsets.ISO_8859_1) } catch (e: SocketTimeoutException) { null }
     }
 
+    /** Sends one request for [path] on [sock] (closing it afterwards) and returns the answer. */
+    private fun ask(sock: Socket, path: String): String? {
+        sock.getOutputStream().write("GET $path HTTP/1.1\r\nHost: $hp\r\nConnection: close\r\n\r\n".toByteArray())
+        return answerOf(sock)
+    }
+
     @Test fun extraConnectionsAreRefused() {
-        val per = RelayServer.MAX_PER_ADDRESS
-        val idle = (0 until RelayServer.MAX_CONNECTIONS).map { connectFrom("127.0.0.${2 + it / per}") }
+        relay.idleWaitMs = 20_000
+        val path = relay.url(hp, session(), "$castBase/seg0.ts").substringAfter(hp)
+        connectFrom("127.0.0.5").use { sock -> assertTrue(ask(sock, path)?.startsWith("HTTP/1.1 200") == true) }
+        val idle = (1..RelayServer.MAX_CONNECTIONS).map { connectFrom("127.0.0.5") }
         try {
-            connectFrom("127.0.0.${3 + RelayServer.MAX_CONNECTIONS / per}").use { sock ->
+            connectFrom("127.0.0.5").use { sock ->
                 val answer = answerOf(sock)
                 assertTrue("an extra connection was kept waiting", answer != null && answer.startsWith("HTTP/1.1 503"))
             }
         } finally { idle.forEach { it.close() } }
     }
 
-    @Test fun oneDeviceCannotTakeEveryConnection() {
-        val s = session()
-        val path = relay.url(hp, s, "$castBase/seg0.ts").substringAfter(hp)
-        fun ask(sock: Socket): String? {
-            sock.getOutputStream().write("GET $path HTTP/1.1\r\nHost: $hp\r\nConnection: close\r\n\r\n".toByteArray())
-            return answerOf(sock)
-        }
-        // Closed connections give their places back.
-        for (i in 1..RelayServer.MAX_PER_ADDRESS * 2) {
-            connectFrom("127.0.0.2").use { sock -> assertTrue("request $i", ask(sock)?.startsWith("HTTP/1.1 200") == true) }
-        }
-        val idle = (1..RelayServer.MAX_PER_ADDRESS).map { connectFrom("127.0.0.2") }
+    @Test fun devicesWithoutASessionShareAFewConnections() {
+        relay.idleWaitMs = 20_000
+        val path = relay.url(hp, session(), "$castBase/seg0.ts").substringAfter(hp)
+        val per = RelayServer.MAX_PER_STRANGER
+        // The TV asks for the cast once.
+        connectFrom("127.0.0.5").use { sock -> assertTrue(ask(sock, path)?.startsWith("HTTP/1.1 200") == true) }
+        val held = ArrayList<Socket>()
         try {
+            // Closed connections give their places back.
+            for (i in 1..per * 2) {
+                connectFrom("127.0.0.2").use { sock -> assertTrue("request $i", ask(sock, "/x/nope/http/a/")?.startsWith("HTTP/1.1 404") == true) }
+            }
+            repeat(per) { held += connectFrom("127.0.0.2") }
             connectFrom("127.0.0.2").use { sock ->
                 val answer = answerOf(sock)
                 assertTrue("a device got more than its share: $answer", answer != null && answer.startsWith("HTTP/1.1 503"))
             }
-            // Another device is still served.
-            connectFrom("127.0.0.3").use { sock -> assertTrue(ask(sock)?.startsWith("HTTP/1.1 200") == true) }
-        } finally { idle.forEach { it.close() } }
+            repeat(RelayServer.MAX_STRANGERS - per) { held += connectFrom("127.0.0.3") }
+            connectFrom("127.0.0.4").use { sock ->
+                val answer = answerOf(sock)
+                assertTrue("devices without a session got more than their share: $answer", answer != null && answer.startsWith("HTTP/1.1 503"))
+            }
+            // The TV is still served.
+            connectFrom("127.0.0.5").use { sock -> assertTrue(ask(sock, path)?.startsWith("HTTP/1.1 200") == true) }
+        } finally { held.forEach { it.close() } }
+    }
+
+    @Test fun theTvIsServedWhileAnotherDeviceHoldsConnectionsFromTwoAddresses() {
+        relay.idleWaitMs = 20_000
+        val path = relay.url(hp, session(), "$castBase/seg0.ts").substringAfter(hp)
+        // The TV asks for the cast once.
+        connectFrom("127.0.0.5").use { sock -> assertTrue(ask(sock, path)?.startsWith("HTTP/1.1 200") == true) }
+        // Another device opens 8 connections from each of two addresses (as its IPv4 and an IPv6 address) and holds them.
+        val held = (1..16).map { connectFrom(if (it <= 8) "127.0.0.2" else "127.0.0.3") }
+        try {
+            // The TV's next requests are served, on several connections at once.
+            val tv = (1..4).map { connectFrom("127.0.0.5") }
+            try {
+                for ((i, sock) in tv.withIndex()) assertTrue("TV request $i", ask(sock, path)?.startsWith("HTTP/1.1 200") == true)
+            } finally { tv.forEach { it.close() } }
+            assertTrue("${relay.strangerConnections}", relay.strangerConnections <= RelayServer.MAX_STRANGERS)
+        } finally { held.forEach { it.close() } }
+    }
+
+    @Test fun requestForAnUnknownSessionEndsTheConnection() {
+        relay.idleWaitMs = 20_000
+        Socket("127.0.0.1", relay.port).use { sock ->
+            sock.soTimeout = 5000
+            sock.getOutputStream().write("GET /x/nope/http/a/ HTTP/1.1\r\nHost: $hp\r\n\r\n".toByteArray())
+            val text = try { String(sock.getInputStream().readBytes(), Charsets.ISO_8859_1) } catch (e: SocketTimeoutException) {
+                fail("the connection was kept open after a request for an unknown session"); ""
+            }
+            assertTrue(text, text.startsWith("HTTP/1.1 404"))
+            assertTrue(text, text.contains("Connection: close"))
+        }
+    }
+
+    @Test fun deviceGroups() {
+        fun a(s: String) = InetAddress.getByName(s)
+        fun g(s: String) = RelayServer.deviceGroup(a(s))
+        assertEquals("192.0.2.7", g("192.0.2.7"))
+        assertNotEquals(g("192.0.2.7"), g("192.0.2.8"))
+        // One device may take any address in its /64 and any link-local address.
+        assertEquals(g("2001:db8:1:2::5"), g("2001:db8:1:2:aaaa:bbbb:cccc:9"))
+        assertNotEquals(g("2001:db8:1:2::5"), g("2001:db8:1:3::5"))
+        assertEquals(g("fe80::1"), g("fe80::abcd:1234:5678:9"))
+        assertNotEquals(g("fe80::1"), g("2001:db8:1:2::5"))
+        val mapped = java.net.Inet6Address.getByAddress(null, ByteArray(16) { i ->
+            when (i) { 10, 11 -> -1; 12 -> 192.toByte(); 13 -> 0; 14 -> 2; 15 -> 7; else -> 0 }
+        }, null)
+        assertEquals("192.0.2.7", RelayServer.deviceGroup(mapped))
     }
 
     @Test fun connectionWithoutARequestIsClosedSoon() {
