@@ -50,12 +50,26 @@ class SubtitlesTest {
     @Test fun srtVariantsAreRewrittenStrictly() {
         val dotted = ok("a.srt", "1\n00:00:01.000 --> 00:00:03.000\nDot\n\n2\n00:00:04.5 --> 00:00:05.25\nTwo\n")
         assertEquals("1\n00:00:01,000 --> 00:00:03,000\nDot\n\n2\n00:00:04,500 --> 00:00:05,250\nTwo\n", dotted.text)
+        assertEquals(2, dotted.cues)
         val noIndex = ok("a.srt", "00:00:01,000 --> 00:00:03,000\nNo index\n\n00:00:04,000 --> 00:00:05,000\nTwo\nlines\n")
         assertEquals("1\n00:00:01,000 --> 00:00:03,000\nNo index\n\n2\n00:00:04,000 --> 00:00:05,000\nTwo\nlines\n", noIndex.text)
         assertEquals(2, noIndex.cues)
         // Numbers that are text stay; position info after the times is dropped.
         val num = ok("a.srt", "7\n00:00:01,000 --> 00:00:02,000 X1:10 X2:20\n42\n")
         assertEquals("1\n00:00:01,000 --> 00:00:02,000\n42\n", num.text)
+    }
+
+    @Test fun srtVariantsMixedInOneFile() {
+        // Numbers that don't start at 1, a cue without one, dots, short hours and minutes-only times, CRLF.
+        val mixed = ok("a.srt", "5\r\n0:00:01.5 --> 0:00:02.75\r\nOne\r\n\r\n00:00:03,000 --> 00:00:04,000\r\nTwo\r\n\r\n" +
+            "9\r\n01:05.000 --> 01:06.000\r\nThree\r\n")
+        assertEquals("1\n00:00:01,500 --> 00:00:02,750\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n\n" +
+            "3\n00:01:05,000 --> 00:01:06,000\nThree\n", mixed.text)
+        assertEquals(3, mixed.cues)
+        // Every timing line is the strict form.
+        val timing = Regex("""^\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}$""")
+        assertEquals(3, mixed.text.lines().count { timing.matches(it) })
+        assertEquals(3, mixed.text.lines().count { "-->" in it })
     }
 
     @Test fun microDvdWithAndWithoutFrameRate() {

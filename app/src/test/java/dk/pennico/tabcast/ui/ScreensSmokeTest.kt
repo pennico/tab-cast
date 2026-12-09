@@ -34,6 +34,10 @@ class ScreensSmokeTest {
     @Test fun browserOpensUrlFromIntent() {
         val i = Intent(ctx, BrowserActivity::class.java).putExtra(BrowserActivity.EXTRA_URL, "https://example.com/")
         val a = Robolectric.buildActivity(BrowserActivity::class.java, i).setup().get()
+        fun webIn(v: android.view.View): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { webIn(g.getChildAt(it)) } }
+        val web = webIn(a.window.decorView)!!
+        assertEquals("https://example.com/", shadowOf(web).lastLoadedUrl)
         a.openSheet()
     }
 

@@ -5,7 +5,6 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -105,7 +104,7 @@ class LinkTest {
         assertFalse(p.closed)
         p.sendKv(Wire.CMD, "c" to Wire.Cmd.PAUSE)
         assertTrue(waitFor { got.any { it.type == Wire.CMD } })
-        try { LinkClient.connect("127.0.0.1", s.localPort + 0, mapOf("name" to "x"), timeoutMs = 500).close() } catch (e: Exception) { fail("second client: $e") }
+        try { LinkClient.connect("127.0.0.1", s.localPort, mapOf("name" to "x"), timeoutMs = 500).close() } catch (e: Exception) { fail("second client: $e") }
     }
 
     @Test fun aNewTabletReplacesTheOld() {
@@ -144,11 +143,17 @@ class LinkTest {
     @Test fun closedPeerRefusesToSend() {
         val s = server()
         val p = LinkClient.connect("127.0.0.1", s.localPort, mapOf("name" to "Tab S2")).also { it.start() }
+        assertTrue(waitFor { connected.size == 1 })
         var why: Throwable? = Exception("not called")
         p.onClosed = { why = it }
         p.close()
+        // A close asked for here is no error; nothing goes out after it.
         assertNull(why)
+        assertTrue(p.closed)
         assertFalse(p.send(Wire.PING))
-        assertNotNull(s)
+        assertFalse(p.sendKv(Wire.CMD, "c" to Wire.Cmd.PAUSE))
+        // The other side sees the link end, and never the message.
+        assertTrue(waitFor { connected[0].closed })
+        assertTrue(got.none { it.type == Wire.CMD })
     }
 }
