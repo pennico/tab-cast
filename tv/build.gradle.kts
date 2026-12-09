@@ -14,8 +14,8 @@ android {
         applicationId = "dk.pennico.tabcast.tv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 17
-        versionName = "0.6.0"
+        versionCode = 18
+        versionName = "0.6.1"
     }
 
     val sharedDebugKey = System.getenv("TABCAST_DEBUG_KEYSTORE")?.takeIf { it.isNotBlank() }?.let { file(it) } // see app/
