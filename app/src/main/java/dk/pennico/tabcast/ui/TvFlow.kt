@@ -54,7 +54,8 @@ object TvFlow {
             textSize = 24f
         }
         act.dialog("Pair with $tv")
-            .setMessage((message?.let { "$it\n\n" } ?: "") + "Tab Cast TV shows a 6-digit code. Type it here (once; the tablet remembers the pairing).")
+            .setMessage((message?.let { "$it\n\n" } ?: "") + "Tab Cast TV shows a 6-digit code. Type it here (once; the tablet remembers the pairing). " +
+                "No code on the TV? Press \"Pair a device\" on its start screen.")
             .setView(act.column(20) { addView(input, matchWrap()) })
             .setPositiveButton("Pair") { _, _ ->
                 act.lifecycleScope.launch {

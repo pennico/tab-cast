@@ -281,6 +281,7 @@ async function askCode() {
   const r = await post('/api/pair/start', { name: $('#devName').value.trim() || guessName() });
   const j = await r.json().catch(() => ({}));
   $('#pairMsg').textContent = j.shown ? 'The TV shows a 6-digit code now.' :
+    j.needTv ? 'Press "Pair a device" on the TV\'s start screen to show a code (after repeated wrong codes only the TV can).' :
     'The TV is already showing a code (or pairing pauses for a minute after wrong codes).';
 }
 function showPair() {

@@ -69,6 +69,8 @@ class TvActivity : Activity() {
         /** Videos that play this long or less are previews/ads: not switched to full screen by themselves. */
         private const val MIN_AUTO_SECONDS = 45.0
         const val SUBS_FAILED = "Subtitles off: this track can't be shown on this TV"
+        /** After repeated wrong codes devices can't make the TV show a code: what to do. */
+        const val PAIR_ON_TV = "Press \"Pair a device\" on the TV's start screen to show a code"
         /**
          * 0.6.1: false: the start screen lets the TV's screensaver and sleep start (only a page, a video, a film or a
          * mirrored screen keeps the screen on). true: the screen stays on all the time, as up to 0.6.0.
@@ -390,7 +392,8 @@ class TvActivity : Activity() {
             if (!p.authorized) {
                 // 0.3.0: an unpaired tablet (also a 0.2 one, once) must enter the PIN shown here; nothing else counts.
                 AppLog.i("link: ${p.hello["name"] ?: "?"} (${p.remote}) isn't paired; showing a code")
-                pairing.showPin("${p.hello["name"] ?: "A tablet"} at ${p.remote} wants to pair", fromDevice = true)
+                val shown = pairing.showPin("${p.hello["name"] ?: "A tablet"} at ${p.remote} wants to pair", fromDevice = true)
+                if (shown == null && pairing.onlyTvShowsPin) main.post { pairOnTvNote() }
                 p.onMessage = { m -> if (m.type == Wire.PAIR) main.post { linkPair(s, p, m.kv()) } }
                 p.onClosed = {}
                 return@LinkServer
@@ -444,8 +447,12 @@ class TvActivity : Activity() {
             is Pairing.Result.Wrong -> p.sendKv(Wire.PAIR_RESULT, "ok" to false, "tries" to r.triesLeft, "error" to "wrong code")
             is Pairing.Result.Locked -> p.sendKv(Wire.PAIR_RESULT, "ok" to false, "wait" to r.seconds, "error" to "too many wrong codes")
             Pairing.Result.NoPin -> {
-                pairing.showPin("${p.hello["name"] ?: "A tablet"} at ${p.remote} wants to pair", fromDevice = true)
-                p.sendKv(Wire.PAIR_RESULT, "ok" to false, "error" to "no code on the TV; a new one is shown if possible")
+                val shown = pairing.showPin("${p.hello["name"] ?: "A tablet"} at ${p.remote} wants to pair", fromDevice = true)
+                // After repeated wrong codes only the TV's own button shows a code: say so instead of "wait".
+                val onTv = shown == null && pairing.onlyTvShowsPin
+                if (onTv) pairOnTvNote()
+                val why = if (onTv) PAIR_ON_TV.replaceFirstChar { it.lowercase() } else "no code on the TV; a new one is shown if possible"
+                p.sendKv(Wire.PAIR_RESULT, "ok" to false, "error" to why)
             }
         }
     }
@@ -1042,6 +1049,15 @@ class TvActivity : Activity() {
     // ---------------------------------------------------------------------------------------------- pairing
 
     private val hidePinLater = Runnable { pairing.hidePin() }
+    private var pairOnTvNoted = 0L
+
+    /** A device wants to pair while only the TV's own button shows a code: says so on the TV (at most once a minute). */
+    private fun pairOnTvNote() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (pairOnTvNoted != 0L && now - pairOnTvNoted < 60_000) return
+        pairOnTvNoted = now
+        note("A device wants to pair: ${PAIR_ON_TV.replaceFirstChar { it.lowercase() }}", 8000)
+    }
 
     private fun showPin(pin: String?, why: String?) {
         main.removeCallbacks(hidePinLater)

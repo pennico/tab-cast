@@ -48,6 +48,9 @@ class Pairing(private val store: Store, private val clock: () -> Long = System::
 
     val currentPin: String? get() = synchronized(lock) { pin?.takeIf { clock() < pinUntil } }
 
+    /** After [DEVICE_LOCKOUTS] lockouts: devices can't make the TV show a PIN, only "Pair a device" on the TV can. */
+    val onlyTvShowsPin: Boolean get() = synchronized(lock) { lockouts >= DEVICE_LOCKOUTS }
+
     /**
      * Shows a PIN on the TV (a new one unless one is still valid). [reason] says who asked ("Pair a device" on the TV,
      * or "a device at 192.0.2.10 wants to pair"). Device requests are limited to one per [KNOCK_MS]; they get null

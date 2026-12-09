@@ -8,6 +8,7 @@ import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -65,12 +66,15 @@ class Peer(private val socket: Socket, val name: String) {
     private var lastPong = Long.MIN_VALUE / 2
     /** For [LinkServer]: told once when the peer closes. */
     internal var onClosedInternal: ((Peer) -> Unit)? = null
+    /** For [LinkServer]: told when the unpaired device sends a PIN (it is still pairing). */
+    internal var onPairInternal: ((Peer) -> Unit)? = null
 
     var onMessage: (Wire.Msg) -> Unit = {}
     var onClosed: (Throwable?) -> Unit = {}
 
     val closed: Boolean get() = closedFlag.get()
     val remote: String get() = (socket.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: "?"
+    internal val remoteAddress: InetAddress? get() = socket.inetAddress
 
     fun start() {
         socket.soTimeout = READ_TIMEOUT_MS
@@ -207,7 +211,7 @@ class Peer(private val socket: Socket, val name: String) {
             }
             Wire.PONG -> rttMs = (System.nanoTime() - Wire.long(m.payload)) / 1e6
             Wire.BYE -> return false
-            Wire.PAIR -> onMessage(m)
+            Wire.PAIR -> { onPairInternal?.invoke(this); onMessage(m) }
             else -> {}   // nothing else counts before pairing
         }
         return true
@@ -230,8 +234,10 @@ class Peer(private val socket: Socket, val name: String) {
  * ([promote] after a valid PIN) and never pushes the paired tablet out.
  *
  * Before pairing a device gets little: at most [MAX_HANDSHAKES] handshakes and [MAX_UNPAIRED] unpaired links at a
- * time (more are refused), a short HELLO, short messages (see [Peer]), no TV name, version, screen or free space in
- * the HELLO_ACK ([PAIRED_ONLY_ACK_KEYS]), and [UNPAIRED_MS] to pair before its link is closed.
+ * time (more are refused), [MAX_HANDSHAKES_PER_ADDRESS] and [MAX_UNPAIRED_PER_ADDRESS] of them from one device (its
+ * oldest unpaired link makes room for a new one), a short HELLO, short messages (see [Peer]), no TV name, version, screen
+ * or free space in the HELLO_ACK ([PAIRED_ONLY_ACK_KEYS]), and [UNPAIRED_MS] after connecting or after its last PIN to
+ * pair before its link is closed. A device at an address a paired device used is not held back by what others hold.
  */
 class LinkServer(private val port: Int = Wire.PORT, private val name: String = "tv",
                  private val helloAck: (Map<String, String>) -> Map<String, Any?>,
@@ -245,9 +251,14 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
     /** Monotonic milliseconds (replaceable in tests). */
     internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000 }
     internal var handshakeMs: Long = HANDSHAKE_MS.toLong()
+    /** Starts a handshake's thread (tests make it fail). */
+    internal var startThread: (Runnable) -> Unit = { r -> Thread(r, "link-handshake").apply { isDaemon = true }.start() }
     private val handshakes = AtomicInteger()
-    /** Unpaired links and when each started. */
+    private val handshakesFrom = ConcurrentHashMap<InetAddress, Int>()
+    /** Unpaired links and when each started (or last sent a PIN). */
     private val unpaired = ConcurrentHashMap<Peer, Long>()
+    /** Addresses a paired device connected from. */
+    private val known: MutableSet<InetAddress> = ConcurrentHashMap.newKeySet()
 
     val localPort: Int get() = server?.localPort ?: port
 
@@ -281,19 +292,30 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
     private fun acceptLoop(s: ServerSocket) {
         while (!s.isClosed) {
             val c = try { s.accept() } catch (e: Throwable) { break }
+            val from = c.inetAddress
+            var counted = false
             try {
-                if (handshakes.incrementAndGet() > MAX_HANDSHAKES) {
-                    handshakes.decrementAndGet()
+                val all = handshakes.incrementAndGet()
+                val mine = handshakesFrom.merge(from, 1, Int::plus)!!
+                counted = true
+                if (mine > MAX_HANDSHAKES_PER_ADDRESS || (all > MAX_HANDSHAKES && from !in known)) {
+                    counted = false
+                    endHandshake(from)
                     try { c.close() } catch (_: Exception) {}
                     continue
                 }
-                Thread({ try { handshake(c) } finally { handshakes.decrementAndGet() } }, "link-handshake")
-                    .apply { isDaemon = true }.start()
+                startThread(Runnable { try { handshake(c) } finally { endHandshake(from) } })
             } catch (e: Throwable) {
-                // No thread for it (out of threads or memory): refuse this one, keep listening.
+                // No thread for it (out of threads or memory): refuse this one, give its place back, keep listening.
+                if (counted) endHandshake(from)
                 try { c.close() } catch (_: Exception) {}
             }
         }
+    }
+
+    private fun endHandshake(from: InetAddress) {
+        handshakes.decrementAndGet()
+        handshakesFrom.compute(from) { _, n -> if (n == null || n <= 1) null else n - 1 }
     }
 
     private fun handshake(c: Socket) {
@@ -311,15 +333,21 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
             p.clockMs = clockMs
             p.hello = hello
             p.authorized = ok
+            val from = c.inetAddress
+            if (ok) known += from
             if (!ok) {
                 synchronized(unpaired) {
-                    if (unpaired.size >= MAX_UNPAIRED) {
+                    // A device that connects again replaces its oldest unpaired link (it no longer reads that one).
+                    val mine = unpaired.entries.filter { it.key.remoteAddress == from }.sortedBy { it.value }
+                    for (i in 0..mine.size - MAX_UNPAIRED_PER_ADDRESS) mine[i].key.close(IOException("the device connected again"))
+                    if (unpaired.size >= MAX_UNPAIRED && from !in known) {
                         log("link: ${hello["name"] ?: "a device"} (${p.remote}) refused: $MAX_UNPAIRED devices already wait to pair")
                         c.close()
                         return
                     }
                     p.pairingOnly = true
                     p.onClosedInternal = { unpaired.remove(it) }
+                    p.onPairInternal = { unpaired.replace(it, clockMs()) }
                     unpaired[p] = clockMs()
                 }
             }
@@ -349,10 +377,14 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
         p.authorized = true
         p.pairingOnly = false
         unpaired.remove(p)
+        p.remoteAddress?.let { known += it }
         makeActive(p)
     }
 
-    /** Closes unpaired links older than [UNPAIRED_MS], and those whose last word went out [ENDING_MS] ago. */
+    /**
+     * Closes unpaired links that connected or sent their last PIN [UNPAIRED_MS] ago, and those whose last word went out
+     * [ENDING_MS] ago.
+     */
     internal fun reap(now: Long) {
         for ((p, since) in unpaired) {
             val end = p.endingSince
@@ -379,9 +411,13 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
         const val HANDSHAKE_MS = 5000
         /** Handshakes at a time; more connections are closed at once. */
         const val MAX_HANDSHAKES = 8
+        /** Handshakes at a time from one device. */
+        const val MAX_HANDSHAKES_PER_ADDRESS = 2
         /** Unpaired links at a time; more are refused. */
         const val MAX_UNPAIRED = 8
-        /** An unpaired link is closed after this (a PIN is valid for 2 minutes). */
+        /** Unpaired links at a time from one device; a new one closes its oldest. */
+        const val MAX_UNPAIRED_PER_ADDRESS = 2
+        /** An unpaired link is closed this long after it connected or sent its last PIN (a PIN is valid for 2 minutes). */
         const val UNPAIRED_MS = 3 * 60_000L
         /** After a locked pairing answer, the device gets this long to read it before its link is closed. */
         const val ENDING_MS = 2000L

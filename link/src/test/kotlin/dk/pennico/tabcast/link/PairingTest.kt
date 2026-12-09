@@ -82,6 +82,7 @@ class PairingTest {
     @Test fun lockoutsEscalate() {
         val waits = ArrayList<Int>()
         for (i in 0 until Pairing.DEVICE_LOCKOUTS) {
+            assertFalse(p.onlyTvShowsPin)
             assertNotNull("PIN $i", p.showPin("a device wants to pair", fromDevice = true))
             val r = lockOut()
             waits += r.seconds
@@ -94,9 +95,11 @@ class PairingTest {
         // Three lockouts: devices get no PIN any more, however long they wait.
         now += 24 * 3600_000L
         assertNull(p.showPin("a device wants to pair", fromDevice = true))
+        assertTrue(p.onlyTvShowsPin)
         assertTrue(p.pair("000000", "x", "web") is Pairing.Result.NoPin)
         // "Pair a device" on the TV shows one and starts the count again.
         assertNotNull(p.showPin("Pair a device"))
+        assertFalse(p.onlyTvShowsPin)
         assertEquals(60, lockOut().seconds)
         now += 60_000
         assertNotNull(p.showPin("a device wants to pair", fromDevice = true))

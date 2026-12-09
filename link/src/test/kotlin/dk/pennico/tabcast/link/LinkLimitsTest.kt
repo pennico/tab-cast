@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Assume
 import org.junit.Test
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -15,6 +16,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -41,6 +43,31 @@ class LinkLimitsTest {
             .also { it.setup(); it.start(); servers += it }
 
     private fun socket(port: Int): Socket = Socket("127.0.0.1", port).also { sockets += it }
+
+    /** A connection from the local address [from] (127.0.0.x); the test is skipped where only 127.0.0.1 works. */
+    private fun socketFrom(from: String, port: Int): Socket = try {
+        Socket(InetAddress.getByName("127.0.0.1"), port, InetAddress.getByName(from), 0).also { sockets += it }
+    } catch (e: IOException) {
+        Assume.assumeNoException("this system has no loopback address $from", e)
+        throw e
+    }
+
+    /** What [LinkClient.connect] does, from the local address [from]. */
+    private fun linkFrom(from: String, port: Int, hello: Map<String, Any?>): Peer {
+        val c = socketFrom(from, port)
+        c.soTimeout = 3000
+        val out = DataOutputStream(c.getOutputStream())
+        Wire.writeMagic(out)
+        Wire.write(out, Wire.HELLO, payload = Wire.kv(*hello.toList().toTypedArray()))
+        out.flush()
+        if (!Wire.readMagic(c.getInputStream())) throw IOException("closed")
+        val ack = Wire.read(DataInputStream(c.getInputStream()), Wire.MAX_HELLO)
+        return Peer(c, "test").also { it.hello = ack.kv() }
+    }
+
+    /** [n] connections that send nothing, at most [per] from each address from 127.0.0.[first] on. */
+    private fun stalled(port: Int, n: Int, per: Int, first: Int = 2): List<Socket> =
+        (0 until n).map { socketFrom("127.0.0.${first + it / per}", port) }
 
     private fun closedWithin(s: Socket, ms: Int): Boolean {
         s.soTimeout = ms
@@ -93,22 +120,87 @@ class LinkLimitsTest {
     /** Handshakes and unpaired links are limited in number; a paired tablet still gets in. */
     @Test fun handshakesAndUnpairedLinksAreLimited() {
         val s = server(setup = { handshakeMs = 60_000 })
-        val stalled = (1..LinkServer.MAX_HANDSHAKES).map { socket(s.localPort) }
+        val per = LinkServer.MAX_HANDSHAKES_PER_ADDRESS
+        val held = stalled(s.localPort, LinkServer.MAX_HANDSHAKES, per)
         assertTrue(waitFor { s.handshaking == LinkServer.MAX_HANDSHAKES })
-        assertTrue("one more is closed at once", closedWithin(socket(s.localPort), 2000))
-        stalled.forEach { it.close() }
+        assertTrue("one more is closed at once", closedWithin(socketFrom("127.0.0.${3 + LinkServer.MAX_HANDSHAKES / per}", s.localPort), 2000))
+        held.forEach { it.close() }
         assertTrue(waitFor { s.handshaking == 0 })
 
-        val waiting = (1..LinkServer.MAX_UNPAIRED).map { i ->
-            LinkClient.connect("127.0.0.1", s.localPort, mapOf("name" to "u$i")).also { assertEquals("false", it.hello["paired"]); it.start() }
+        val up = LinkServer.MAX_UNPAIRED_PER_ADDRESS
+        val waiting = (0 until LinkServer.MAX_UNPAIRED).map { i ->
+            linkFrom("127.0.0.${2 + i / up}", s.localPort, mapOf("name" to "u$i")).also { assertEquals("false", it.hello["paired"]); it.start() }
         }
         assertTrue(waitFor { s.unpairedCount == LinkServer.MAX_UNPAIRED })
-        try { LinkClient.connect("127.0.0.1", s.localPort, mapOf("name" to "one more"), timeoutMs = 2000).close(); fail("refused") } catch (e: IOException) {}
-        val tablet = LinkClient.connect("127.0.0.1", s.localPort, mapOf("name" to "paired", "token" to "good"))
+        try {
+            linkFrom("127.0.0.${3 + LinkServer.MAX_UNPAIRED / up}", s.localPort, mapOf("name" to "one more")).close(); fail("refused")
+        } catch (e: IOException) {}
+        val tablet = linkFrom("127.0.0.${3 + LinkServer.MAX_UNPAIRED / up}", s.localPort, mapOf("name" to "paired", "token" to "good"))
         assertEquals("true", tablet.hello["paired"])
         tablet.close()
         waiting.forEach { it.close() }
         assertTrue(waitFor { s.unpairedCount == 0 })
+    }
+
+    /** One device can't take every handshake: past its share it is closed at once, another device still gets in. */
+    @Test fun oneDeviceGetsItsShareOfHandshakes() {
+        val s = server(setup = { handshakeMs = 60_000 })
+        stalled(s.localPort, LinkServer.MAX_HANDSHAKES_PER_ADDRESS, LinkServer.MAX_HANDSHAKES_PER_ADDRESS)
+        assertTrue(waitFor { s.handshaking == LinkServer.MAX_HANDSHAKES_PER_ADDRESS })
+        assertTrue("one more from the same device is closed at once", closedWithin(socketFrom("127.0.0.2", s.localPort), 2000))
+        val tablet = linkFrom("127.0.0.3", s.localPort, mapOf("name" to "tablet", "token" to "good"))
+        assertEquals("true", tablet.hello["paired"])
+        tablet.close()
+    }
+
+    /** A paired tablet gets in while other devices hold every handshake and every unpaired place. */
+    @Test fun aPairedTabletGetsInWhileOthersHoldEveryPlace() {
+        val s = server(setup = { handshakeMs = 60_000 })
+        linkFrom("127.0.0.9", s.localPort, mapOf("name" to "tablet", "token" to "good")).close()
+        val held = stalled(s.localPort, LinkServer.MAX_HANDSHAKES, LinkServer.MAX_HANDSHAKES_PER_ADDRESS)
+        assertTrue(waitFor { s.handshaking == LinkServer.MAX_HANDSHAKES })
+        val again = try { linkFrom("127.0.0.9", s.localPort, mapOf("name" to "tablet", "token" to "good")) } catch (e: IOException) {
+            fail("the paired tablet was turned away ($e)"); return
+        }
+        assertEquals("true", again.hello["paired"])
+        again.close()
+        held.forEach { it.close() }
+        assertTrue(waitFor { s.handshaking == 0 })
+        // its address may also pair anew while strangers wait to pair everywhere else
+        val up = LinkServer.MAX_UNPAIRED_PER_ADDRESS
+        (0 until LinkServer.MAX_UNPAIRED).map { i -> linkFrom("127.0.0.${2 + i / up}", s.localPort, mapOf("name" to "u$i")).also { it.start() } }
+        assertTrue(waitFor { s.unpairedCount == LinkServer.MAX_UNPAIRED })
+        val fresh = try { linkFrom("127.0.0.9", s.localPort, mapOf("name" to "tablet, token lost")) } catch (e: IOException) {
+            fail("the paired tablet's address couldn't pair anew ($e)"); return
+        }
+        assertEquals("false", fresh.hello["paired"])
+        fresh.close()
+    }
+
+    /** A device that connects again to pair replaces its own oldest unpaired link instead of being refused. */
+    @Test fun aDeviceThatConnectsAgainReplacesItsOldestUnpairedLink() {
+        val s = server()
+        val links = (1..LinkServer.MAX_UNPAIRED_PER_ADDRESS).map { linkFrom("127.0.0.2", s.localPort, mapOf("name" to "t$it")).also { p -> p.start() } }
+        assertTrue(waitFor { s.unpairedCount == LinkServer.MAX_UNPAIRED_PER_ADDRESS })
+        val newest = linkFrom("127.0.0.2", s.localPort, mapOf("name" to "t again")).also { it.start() }
+        assertTrue("the oldest link was closed", waitFor { links.first().closed })
+        assertFalse(newest.closed)
+        assertTrue(links.drop(1).none { it.closed })
+        assertEquals(LinkServer.MAX_UNPAIRED_PER_ADDRESS, s.unpairedCount)
+    }
+
+    /** A handshake whose thread can't be started (out of threads or memory) gives its place back. */
+    @Test fun aHandshakeThatCantStartGivesItsPlaceBack() {
+        var fail = true
+        val s = server()
+        val start = s.startThread
+        s.startThread = { r -> if (fail) throw OutOfMemoryError("test") else start(r) }
+        repeat(LinkServer.MAX_HANDSHAKES + 1) { assertTrue(closedWithin(socket(s.localPort), 2000)) }
+        fail = false
+        assertTrue("${s.handshaking} places still taken", waitFor { s.handshaking == 0 })
+        val tablet = LinkClient.connect("127.0.0.1", s.localPort, mapOf("name" to "tablet", "token" to "good"))
+        assertEquals("true", tablet.hello["paired"])
+        tablet.close()
     }
 
     /** The TV's name, version, screen and free space go only to a paired device; what pairing needs goes to all. */
@@ -224,6 +316,29 @@ class LinkLimitsTest {
         s.reap(now + LinkServer.UNPAIRED_MS)
         assertTrue(waitFor { u.closed })
         assertEquals(0, s.unpairedCount)
+    }
+
+    /** Each PIN the device sends gives it the full time again: a new code shown after an old one ran out can be typed. */
+    @Test fun aPinGivesAnUnpairedLinkMoreTime() {
+        var now = 0L
+        val pins = CopyOnWriteArrayList<String>()
+        val s = server(setup = { clockMs = { now } }) { p ->
+            p.onMessage = { m -> if (m.type == Wire.PAIR) { pins += m.kv()["pin"] ?: ""; p.sendKv(Wire.PAIR_RESULT, "ok" to false, "error" to "no code on the TV") } }
+        }
+        val results = CopyOnWriteArrayList<Map<String, String>>()
+        val u = LinkClient.connect("127.0.0.1", s.localPort, mapOf("name" to "u"))
+        u.onMessage = { m -> if (m.type == Wire.PAIR_RESULT) results += m.kv() }
+        u.start()
+        assertTrue(waitFor { s.unpairedCount == 1 })
+        now = LinkServer.UNPAIRED_MS - 30_000
+        u.sendKv(Wire.PAIR, "pin" to "111111")
+        assertTrue(waitFor { results.isNotEmpty() })
+        s.reap(LinkServer.UNPAIRED_MS)
+        s.reap(now + LinkServer.UNPAIRED_MS - 1)
+        assertFalse("closed although it sent a PIN 30 s ago", u.closed)
+        s.reap(now + LinkServer.UNPAIRED_MS)
+        assertTrue(waitFor { u.closed })
+        assertEquals(listOf("111111"), pins)
     }
 
     /** An error thrown while handling a message (even out of memory) ends that link only, never the app. */

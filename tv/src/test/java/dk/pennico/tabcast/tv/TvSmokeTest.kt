@@ -326,6 +326,55 @@ class TvSmokeTest {
         c.pause().stop().destroy()
     }
 
+    /**
+     * After repeated wrong codes devices can no longer make the TV show a code: the tablet, the web page and the TV
+     * itself say to press "Pair a device" on the TV instead of "wait".
+     */
+    @Test fun afterRepeatedWrongCodesTheTvButtonIsNamed() {
+        var now = 1_000_000L
+        TvApp.pairing = dk.pennico.tabcast.link.Pairing(object : dk.pennico.tabcast.link.Pairing.Store {
+            override fun load() = emptyList<dk.pennico.tabcast.link.Pairing.Device>()
+            override fun save(devices: List<dk.pennico.tabcast.link.Pairing.Device>) {}
+        }, { now })
+        TvActivity.port = 0
+        WebRemote.PORT_SETTING = 0
+        val c = Robolectric.buildActivity(TvActivity::class.java).setup()
+        val a = c.get()
+        val pairing = TvApp.pairing
+        repeat(dk.pennico.tabcast.link.Pairing.DEVICE_LOCKOUTS) {
+            val pin = pairing.showPin("a device wants to pair", fromDevice = true)!!
+            val wrong = if (pin == "123456") "654321" else "123456"
+            while (pairing.pair(wrong, "x", "web") !is dk.pennico.tabcast.link.Pairing.Result.Locked) { /* next try */ }
+            now += dk.pennico.tabcast.link.Pairing.MAX_LOCK_MS + 1
+        }
+        assertTrue(pairing.onlyTvShowsPin)
+
+        // the tablet: no code appears, and the answer to a code names the TV's button
+        val p = LinkClient.connect("127.0.0.1", a.linkPort!!, mapOf("name" to "new tablet"))
+        val pairRes = CopyOnWriteArrayList<Map<String, String>>()
+        p.onMessage = { m -> if (m.type == Wire.PAIR_RESULT) pairRes += m.kv() }
+        p.start()
+        p.sendKv(Wire.PAIR, "pin" to "000000", "name" to "new tablet")
+        assertTrue(pump { pairRes.isNotEmpty() })
+        assertNull(pairing.currentPin)
+        assertTrue(pairRes.single().toString(), pairRes.single()["error"]!!.contains("\"Pair a device\" on the TV"))
+        assertTrue("the TV says it too", pump { a.window.decorView.allTexts().any { "Pair a device" in it && "wants to pair" in it } })
+        p.close()
+
+        // the web page: no code shown, and it learns why
+        val w = a.webPort!!
+        val start = JSONObject(http(w, "/api/pair/start", """{"name":"iPhone"}""").body)
+        assertEquals(false, start.getBoolean("shown"))
+        assertEquals(true, start.getBoolean("needTv"))
+        assertTrue(JSONObject(http(w, "/api/pair", """{"pin":"000000","name":"iPhone"}""").body).getString("error").contains("Pair a device"))
+
+        // the TV's own button shows a code and lets devices ask again
+        pairing.showPin("Pair a device (on the TV)")
+        assertEquals(false, pairing.onlyTvShowsPin)
+        assertEquals(false, JSONObject(http(w, "/api/pair/start", """{"name":"iPhone"}""").body).getBoolean("needTv"))
+        c.pause().stop().destroy()
+    }
+
     /** Every visible text under this view (0.5.2: the TV's note). */
     private fun android.view.View.allTexts(): List<String> = when {
         visibility != android.view.View.VISIBLE -> emptyList()

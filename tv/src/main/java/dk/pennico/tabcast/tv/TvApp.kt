@@ -20,7 +20,7 @@ class TvApp : Application() {
     companion object {
         /** Who may control this TV (0.3.0): the tablet's link and the web remote both check it. */
         lateinit var pairing: Pairing
-            private set
+            internal set   // tests replace it with one on a fake clock
     }
 
     override fun onCreate() {

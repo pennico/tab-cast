@@ -177,9 +177,23 @@ object TvLink {
         class Failed(val why: String) : PairOutcome()
     }
 
-    /** Sends the PIN shown on the TV; on success keeps the token and the link carries on paired. */
+    /**
+     * Sends the PIN shown on the TV; on success keeps the token and the link carries on paired. When the TV has closed
+     * the link meanwhile (the PIN question stayed open a long time) it connects again first: a code the TV still
+     * shows stays valid.
+     */
     suspend fun pair(pin: String): PairOutcome {
-        val p = peer ?: return PairOutcome.Failed("not connected to the TV")
+        var p = peer
+        if (p == null || p.closed) {
+            val st = _state.value
+            val host = st.host ?: return PairOutcome.Failed("not connected to the TV")
+            when (val err = connect(host, st.tvName ?: host)) {
+                null -> return PairOutcome.Ok          // paired meanwhile
+                NEEDS_PAIRING -> {}
+                else -> return PairOutcome.Failed(err)
+            }
+            p = peer ?: return PairOutcome.Failed("not connected to the TV")
+        }
         val d = CompletableDeferred<Map<String, String>>()
         pairResult = d
         p.sendKv(Wire.PAIR, "pin" to pin.filter { it.isDigit() }, "name" to "${Build.MANUFACTURER} ${Build.MODEL}")

@@ -75,7 +75,8 @@ class WebRemote(private val ctx: Context, private val pairing: Pairing, private 
                 val name = body(r).optString("name").take(40).ifEmpty { "a browser" }
                 val pin = pairing.showPin("$name at ${r.remote} wants to pair", fromDevice = true)
                 AppLog.i("web remote: pairing asked by $name (${r.remote})${if (pin == null) ", no new PIN (locked or asked too often)" else ""}")
-                return Resp.json(200, JSONObject().put("shown", pin != null).toString())
+                return Resp.json(200, JSONObject().put("shown", pin != null)
+                    .put("needTv", pin == null && pairing.onlyTvShowsPin).toString())
             }
             "/api/pair" -> {
                 if (r.method != "POST") return Resp.text(405, "POST")
@@ -89,7 +90,9 @@ class WebRemote(private val ctx: Context, private val pairing: Pairing, private 
                     }
                     is Pairing.Result.Wrong -> Resp.json(200, JSONObject().put("ok", false).put("tries", res.triesLeft).toString())
                     is Pairing.Result.Locked -> Resp.json(423, JSONObject().put("ok", false).put("wait", res.seconds).toString())
-                    Pairing.Result.NoPin -> Resp.json(409, JSONObject().put("ok", false).put("error", "No code on the TV: tap \"Show a code on the TV\" first").toString())
+                    Pairing.Result.NoPin -> Resp.json(409, JSONObject().put("ok", false).put("error",
+                        if (pairing.onlyTvShowsPin) "No code on the TV: ${TvActivity.PAIR_ON_TV.replaceFirstChar { it.lowercase() }}"
+                        else "No code on the TV: tap \"Show a code on the TV\" first").toString())
                 }
             }
         }
