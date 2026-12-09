@@ -18,7 +18,8 @@ object Http {
 
     /**
      * Opens [url0], following up to 8 redirects by hand. [beforeHop] is called with each URL (the first one and every
-     * redirect target) before anything is sent to it; it may throw to stop the fetch there.
+     * redirect target) before anything is sent to it; it may throw to stop the fetch there. A redirect to anything but
+     * http or https (ftp:, file:, jar:) ends the fetch with an IOException.
      */
     fun open(
         url0: String,
@@ -33,8 +34,9 @@ object Http {
         var url = url0
         val staticCookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
         for (hop in 0 until 8) {
+            if (!Urls.isHttp(url)) throw IOException("not a web address: ${Urls.scheme(url).ifEmpty { "relative" }}")
             beforeHop?.invoke(url)
-            val conn = URL(url).openConnection() as HttpURLConnection
+            val conn = URL(url).openConnection() as? HttpURLConnection ?: throw IOException("not a web address")
             conn.instanceFollowRedirects = false
             conn.connectTimeout = connectTimeout
             conn.readTimeout = readTimeout

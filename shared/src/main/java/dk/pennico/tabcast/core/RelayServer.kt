@@ -29,11 +29,18 @@ import java.util.concurrent.atomic.AtomicLong
  * Default Media Receiver needs them for HLS/DASH), and rewrites manifests so segments and keys also go through it.
  *
  * It is not an open proxy on the Wi-Fi: only paths with a live random session id are served, and a session fetches only
- * from its own cast: the stream's host, the page's host, the hosts its playlists name and the redirects of those
- * (each a host and port). Anything else is refused (403) without contacting it or looking up a cookie. Addresses on
- * the local network (loopback, link-local, private, carrier NAT) are refused too, unless the stream itself is on one.
- * The page's own Cookie header goes only to the page's and the stream's host; other hosts get only the cookies the
- * browser holds for them. A session also ends after [idleLimitMs] without requests.
+ * from its own cast: the stream's host, the page's host and the hosts its playlists name (each a host and port).
+ * Redirects of those are followed within that one fetch, but their hosts don't join the cast (except the new host of
+ * a DASH manifest that moved: the client asks for it and its relative references there). Anything else is refused
+ * (403) without contacting it or looking up a cookie, and so is an address whose host part isn't plain (a backslash,
+ * a second '@', a character outside RFC 3986 or outside ASCII), because the platform's HTTP stack and the browser's
+ * cookie store might read another host out of it. Addresses on the local network (loopback, link-local, private,
+ * carrier NAT) are refused too, unless the stream itself is on one.
+ *
+ * Cookies go only to the cast's own hosts: the browser's cookies to the page's and the stream's host and to the
+ * hosts named by a playlist that came from one of those; the page's own Cookie header only to the page's and the
+ * stream's host. A redirect to another host gets no cookies. A session ends after [idleLimitMs] without requests
+ * (a transfer still running counts as activity).
  * Pure JVM (no Android imports) so it is unit-tested on the build server.
  */
 class RelayServer(private val log: (String) -> Unit = {}) {
@@ -54,6 +61,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
 
         /** "host:port" of everything this session may fetch. */
         private val allowed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        /** "host:port" of the hosts that may get the browser's cookies: the cast's own (a subset of [allowed]). */
+        private val withCookies: MutableSet<String> = ConcurrentHashMap.newKeySet()
         private val staticCookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
         internal val upstreamHeaders: Map<String, String> = headers.filterKeys { !it.equals("Cookie", true) }
         private val pageHost: String? = (header("Referer") ?: header("Origin"))?.takeIf { Urls.isHttp(it) }?.let { Urls.host(it) }
@@ -61,25 +70,41 @@ class RelayServer(private val log: (String) -> Unit = {}) {
             private set
         /** Whether the stream itself is on the local network (then local addresses are fine); null = not looked up yet. */
         @Volatile internal var castIsLocal: Boolean? = null
+        /** When the last request started or ended (whichever is later). */
         internal val lastHit = AtomicLong()
+        /** Requests of this session being served right now. */
+        internal val active = AtomicInteger()
 
         init {
-            (header("Referer") ?: header("Origin"))?.takeIf { Urls.isHttp(it) }?.let { allow(it) }
+            (header("Referer") ?: header("Origin"))?.takeIf { Urls.isHttp(it) }?.let { allow(it, cookies = true) }
         }
 
         private fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, true) }?.value
 
-        internal fun allows(url: String): Boolean = endpoint(url) in allowed
-        internal fun allow(url: String) { allowed += endpoint(url) }
+        internal fun allows(url: String): Boolean = plainAuthority(url) && endpoint(url) in allowed
+
+        /** [url]'s host may be fetched from now on; with [cookies], it may get the browser's cookies too. */
+        internal fun allow(url: String, cookies: Boolean) {
+            if (!plainAuthority(url)) return
+            val e = endpoint(url)
+            allowed += e
+            if (cookies) withCookies += e
+        }
+
+        /** Whether [url] is on one of the cast's own hosts, which may get cookies. */
+        internal fun cookiesGo(url: String): Boolean = plainAuthority(url) && endpoint(url) in withCookies
 
         internal fun seedCast(url: String) {
-            allow(url)
+            allow(url, cookies = true)
             if (castHost == null) castHost = Urls.host(url)
         }
 
+        /** Without a request running, the last one started or ended more than [limit] ms before [now]. */
+        internal fun idle(now: Long, limit: Long): Boolean = active.get() == 0 && now - lastHit.get() > limit
+
         /** The cookie for [url]: the browser's for that host, else the page's own only for the page and the stream. */
         internal fun cookieFor(url: String): String? {
-            if (!allows(url)) return null
+            if (!cookiesGo(url)) return null
             val jar = cookies(url)?.takeIf { it.isNotBlank() }
             if (jar != null) return jar
             val h = Urls.host(url)
@@ -94,6 +119,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     private val pool = ThreadPoolExecutor(0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, SynchronousQueue()) { r ->
         Thread(r, "relay").apply { isDaemon = true }
     }
+    /** Open connections per remote address, so one device can't take every connection thread. */
+    private val perAddress = ConcurrentHashMap<InetAddress, Int>()
     private val watchdog = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "relay-deadline").apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
 
@@ -105,6 +132,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     internal var idleLimitMs: Long = 2 * 60 * 60 * 1000L
     /** The whole request head must arrive within this time once its first byte came. */
     internal var headDeadlineMs: Long = 10_000
+    /** A connection without a request (a new one, or kept alive after one) is closed after this long. */
+    internal var idleWaitMs: Int = 5_000
     @Volatile private var server: ServerSocket? = null
     val bytesServed = AtomicLong()
     val requests = AtomicLong()
@@ -134,7 +163,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     fun open(headers: Map<String, String>, masterFilter: ((String) -> String)? = null, onlyManifest: Boolean = false,
              cookies: (String) -> String? = { null }): Session {
         val now = clock()
-        sessions.values.removeIf { now - it.lastHit.get() > idleLimitMs }
+        sessions.values.removeIf { it.idle(now, idleLimitMs) }
         val s = Session(randomId(), headers, cookies, masterFilter, onlyManifest)
         s.lastHit.set(now)
         sessions[s.id] = s
@@ -155,34 +184,54 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     private fun acceptLoop(ss: ServerSocket) {
         while (!ss.isClosed) {
             val s = try { ss.accept() } catch (e: IOException) { break }
-            try { pool.execute { handle(s) } } catch (e: RejectedExecutionException) {
+            val from = s.inetAddress
+            if (perAddress.merge(from, 1, Int::plus)!! > MAX_PER_ADDRESS) {
+                // This device already has its share of the connections: refuse this one.
+                release(from)
+                busy(s)
+                continue
+            }
+            try { pool.execute { try { handle(s) } finally { release(from) } } } catch (e: RejectedExecutionException) {
                 // All connection threads are busy: refuse this one instead of starting more.
-                try {
-                    s.getOutputStream().write(BUSY)
-                } catch (_: IOException) {}
-                try { s.close() } catch (_: IOException) {}
+                release(from)
+                busy(s)
             }
         }
+    }
+
+    private fun release(from: InetAddress) {
+        perAddress.compute(from) { _, n -> if (n == null || n <= 1) null else n - 1 }
+    }
+
+    private fun busy(s: Socket) {
+        try { s.getOutputStream().write(BUSY) } catch (_: IOException) {}
+        try { s.close() } catch (_: IOException) {}
     }
 
     private class Request(val method: String, val target: String, val headers: Map<String, String>)
 
     private fun handle(sock: Socket) {
         try {
-            sock.soTimeout = 30_000
             sock.tcpNoDelay = true
             val input = BufferedInputStream(sock.getInputStream(), 8192)
             val out = BufferedOutputStream(sock.getOutputStream(), 65536)
             while (true) {
-                // Wait (up to the socket timeout) for the next request, then give its head a deadline of its own.
+                // Wait a short time for the next request, then give its head a deadline of its own.
+                sock.soTimeout = idleWaitMs
                 input.mark(1)
                 if (input.read() < 0) break
                 input.reset()
+                sock.soTimeout = 30_000
                 val timer = watchdog.schedule({ try { sock.close() } catch (_: IOException) {} }, headDeadlineMs, TimeUnit.MILLISECONDS)
                 val req = try { readRequest(input) } finally { timer.cancel(false) } ?: break
                 requests.incrementAndGet()
                 val keep = try { serve(req, out) } catch (e: IOException) {
                     lastError = "${e.javaClass.simpleName}: ${e.message}"
+                    false
+                } catch (e: RuntimeException) {
+                    // A bug or an odd answer upstream ends this connection, never the app.
+                    lastError = "${e.javaClass.simpleName}: ${e.message}"
+                    log("relay: $lastError")
                     false
                 }
                 out.flush()
@@ -247,18 +296,23 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         return keep
     }
 
-    /** Fetches [upstream] for [s]. Every redirect target of an allowed fetch is allowed too, once its address passes. */
+    /**
+     * Fetches [upstream] for [s]. Redirects of an allowed fetch are followed when their address is plain and passes
+     * the local-network check; they get cookies only on the cast's own hosts and don't join the cast.
+     */
     private fun fetch(upstream: String, s: Session, method: String, range: String?): Http.Fetched =
         Http.open(upstream, s.upstreamHeaders, { u -> s.cookieFor(u) }, method, range, beforeHop = { u ->
+            if (!plainAuthority(u)) throw Refused("${Urls.host(u)} (the address's host part isn't plain)")
             checkAddress(s, u)
-            s.allow(u)
         })
 
-    /** Refuses [url] when its host resolves to a local-network address and the cast itself is not on one. */
+    /**
+     * Refuses [url] when its host resolves to a local-network address and the cast itself is not on one. Only a
+     * successful lookup of the cast's host is remembered: a failed one fails this request (502) and is tried again.
+     */
     private fun checkAddress(s: Session, url: String) {
-        val castLocal = s.castIsLocal ?: (s.castHost?.let { h ->
-            try { resolve(bare(h)).any { isLocalAddress(it) } } catch (e: IOException) { false }
-        } ?: false).also { s.castIsLocal = it }
+        val castLocal = s.castIsLocal ?: (s.castHost?.let { h -> resolve(bare(h)).any { isLocalAddress(it) } } ?: false)
+            .also { s.castIsLocal = it }
         if (castLocal) return
         val host = Urls.host(url)
         if (resolve(bare(host)).any { isLocalAddress(it) }) throw Refused("$host is on the local network")
@@ -268,7 +322,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     private fun live(sid: String): Session? {
         val s = sessions[sid] ?: return null
         val now = clock()
-        if (now - s.lastHit.get() > idleLimitMs) {
+        if (s.idle(now, idleLimitMs)) {
             sessions.remove(sid, s)
             log("relay: session closed after ${idleLimitMs / 60_000} min without requests")
             return null
@@ -291,6 +345,17 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         val parsed = parseTarget(req.target) ?: return simple(out, 404, "not found")
         val (sid, upstream) = parsed
         val s = live(sid) ?: return simple(out, 404, "unknown or closed session")
+        s.active.incrementAndGet()
+        try {
+            return serveUpstream(req, out, s, sid, upstream)
+        } finally {
+            // A long transfer counts as activity: the idle time starts when it ends.
+            s.lastHit.set(clock())
+            s.active.decrementAndGet()
+        }
+    }
+
+    private fun serveUpstream(req: Request, out: OutputStream, s: Session, sid: String, upstream: String): Boolean {
         if (!s.allows(upstream)) {
             log("relay: refused ${Urls.host(upstream)} (not part of this cast)")
             return simple(out, 403, "not part of this cast")
@@ -329,15 +394,19 @@ class RelayServer(private val log: (String) -> Unit = {}) {
 
             if (manifest != null) {
                 if (manifest == Kind.DASH && f.finalUrl != upstream) {
-                    // Let the client re-request from the final location so relative references resolve there.
+                    // Let the client re-request from the final location so relative references resolve there: the
+                    // manifest's new host is part of the cast from now on (with cookies only if it already had them).
+                    s.allow(f.finalUrl, cookies = false)
                     writeHead(out, 302, listOf("Location" to relayUrl(hostPort, sid, f.finalUrl), "Content-Length" to "0"))
                     return true
                 }
                 var text = String(readAll(body, 16 shl 20), Charsets.UTF_8)
                 val filter = s.masterFilter
                 if (manifest == Kind.HLS && filter != null && HlsFilter.isMaster(text)) text = filter(text)
+                // The playlist's hosts are part of the cast; they get cookies only if the playlist came from a host that does.
+                val own = s.cookiesGo(f.finalUrl)
                 val map = if (s.onlyManifest) { abs: String -> abs } else { abs: String ->
-                    s.allow(abs) // the playlist names it: part of the cast
+                    s.allow(abs, cookies = own)
                     relayUrl(hostPort, sid, abs)
                 }
                 val rewritten = if (manifest == Kind.HLS) ManifestRewriter.rewriteHls(text, f.finalUrl, map)
@@ -380,6 +449,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     companion object {
         /** Connections served at once; more are refused. */
         internal const val MAX_CONNECTIONS = 16
+        /** Connections one remote address may hold at once (a browser opens at most 6 to one server). */
+        internal const val MAX_PER_ADDRESS = 8
         private const val MAX_HEADERS = 100
         private const val MAX_HEAD = 32 shl 10
         private val BUSY = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -417,6 +488,53 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         }
 
         private fun bare(host: String) = host.removePrefix("[").removeSuffix("]")
+
+        private const val USERINFO_CHARS = "-._~!$&'()*+,;=:%"
+
+        /**
+         * Whether [u] is an http(s) URL whose host part (between "://" and the first '/', '?' or '#') every parser
+         * reads alike: at most one '@'; user info of RFC 3986 characters; a host of ASCII letters, digits, '-', '.'
+         * and '_' or an IPv6 literal of hex digits, ':' and '.'; a port of 1 to 5 digits. A backslash, a tab, a '%' in
+         * the host or a character outside ASCII would let Android's HTTP stack or the browser's cookie store see
+         * another host than the relay's checks did.
+         */
+        internal fun plainAuthority(u: String): Boolean {
+            if (!Urls.isHttp(u)) return false
+            val auth = Urls.origin(u).substringAfter("://")
+            val at = auth.indexOf('@')
+            if (at != auth.lastIndexOf('@')) return false
+            if (at >= 0) {
+                val user = auth.substring(0, at)
+                for ((i, c) in user.withIndex()) {
+                    if (c.isAsciiLetterOrDigit() || c in USERINFO_CHARS) {
+                        if (c == '%' && !(i + 2 < user.length && user[i + 1].isHex() && user[i + 2].isHex())) return false
+                    } else return false
+                }
+            }
+            val hostPort = auth.substring(at + 1)
+            val host: String
+            val port: String?
+            if (hostPort.startsWith("[")) {
+                val close = hostPort.indexOf(']')
+                if (close < 0) return false
+                host = hostPort.substring(1, close)
+                if (host.isEmpty() || host.any { !(it.isHex() || it == ':' || it == '.') }) return false
+                val after = hostPort.substring(close + 1)
+                port = if (after.isEmpty()) null else if (after.startsWith(":")) after.substring(1) else return false
+            } else {
+                host = hostPort.substringBefore(':')
+                port = if (':' in hostPort) hostPort.substringAfter(':') else null
+                if (host.isEmpty() || host.any { !(it.isAsciiLetterOrDigit() || it == '-' || it == '.' || it == '_') }) return false
+            }
+            if (port != null) {
+                if (port.isEmpty() || port.length > 5 || port.any { it !in '0'..'9' }) return false
+                if (port.toInt() !in 1..65535) return false
+            }
+            return true
+        }
+
+        private fun Char.isAsciiLetterOrDigit() = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+        private fun Char.isHex() = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
 
         /**
          * Whether [a] is on the local network or the device itself: loopback, link-local, private (RFC 1918, IPv6
