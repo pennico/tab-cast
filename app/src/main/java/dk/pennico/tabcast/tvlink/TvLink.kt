@@ -190,8 +190,11 @@ object TvLink {
     /**
      * Sends the PIN shown on the TV; on success keeps the token and the link carries on paired. When the TV has closed
      * the link meanwhile (the PIN question stayed open a long time) it connects again first: a code the TV still
-     * shows stays valid. A code older than [Pairing.PIN_MS] is not sent then: the TV has a new one by now (connecting
-     * again makes it show one), and checking the old one against it would use up one of the tries.
+     * shows stays valid. A code the TV has replaced is not sent then: checking it against the new one would use up one
+     * of the tries. The TV says so in its answer ([Wire.PinCode]): a new code means the typed one is old; a code that
+     * was already showing (also one from "Pair a device" on the TV) or none (pairing locked) means the typed one is
+     * sent, so the TV's own answer counts. An older TV doesn't say: then a code older than [Pairing.PIN_MS] (counted
+     * from when the tablet last made the TV show one) is taken as replaced.
      */
     suspend fun pair(pin: String): PairOutcome {
         var p = peer
@@ -204,11 +207,16 @@ object TvLink {
                 NEEDS_PAIRING -> {}
                 else -> return PairOutcome.Failed(err)
             }
-            if (shownAt == null || clock() - shownAt >= Pairing.PIN_MS) {
+            p = peer ?: return PairOutcome.Failed("not connected to the TV")
+            val replaced = when (p.hello[Wire.PinCode.KEY]) {
+                Wire.PinCode.NEW -> true
+                Wire.PinCode.SAME, Wire.PinCode.NONE -> false
+                else -> shownAt == null || clock() - shownAt >= Pairing.PIN_MS   // an older TV
+            }
+            if (replaced) {
                 AppLog.i("TV link: the code typed had expired; the TV shows a new one")
                 return PairOutcome.Failed(CODE_EXPIRED)
             }
-            p = peer ?: return PairOutcome.Failed("not connected to the TV")
         }
         val d = CompletableDeferred<Map<String, String>>()
         pairResult = d

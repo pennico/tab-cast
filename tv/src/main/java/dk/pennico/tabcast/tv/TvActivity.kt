@@ -388,12 +388,15 @@ class TvActivity : Activity() {
             mapOf("name" to tvName(), "app" to "Tab Cast TV ${BuildConfig.VERSION_NAME}",
                 "screen" to "${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels}", "acks" to 1,
                 "files" to 1, "free" to films.free(), "mirror" to 1, "codecs" to mirrorCodecs)
-        }, isAuthorized = { pairing.check(it["token"]) != null }) { p ->
+        }, isAuthorized = { pairing.check(it["token"]) != null }, unpairedAck = { p ->
+            // 0.3.0: an unpaired tablet (also a 0.2 one, once) must enter the PIN shown here; nothing else counts. The
+            // tablet is told whether the code is new (one typed before is old) or one that was already showing.
+            AppLog.i("link: ${p.hello["name"] ?: "?"} (${p.remote}) isn't paired; showing a code")
+            val shown = pairing.showPinFor("${p.hello["name"] ?: "A tablet"} at ${p.remote} wants to pair", fromDevice = true)
+            if (shown.pin == null && pairing.onlyTvShowsPin) main.post { pairOnTvNote() }
+            mapOf(Wire.PinCode.KEY to shown.wireValue)
+        }) { p ->
             if (!p.authorized) {
-                // 0.3.0: an unpaired tablet (also a 0.2 one, once) must enter the PIN shown here; nothing else counts.
-                AppLog.i("link: ${p.hello["name"] ?: "?"} (${p.remote}) isn't paired; showing a code")
-                val shown = pairing.showPin("${p.hello["name"] ?: "A tablet"} at ${p.remote} wants to pair", fromDevice = true)
-                if (shown == null && pairing.onlyTvShowsPin) main.post { pairOnTvNote() }
                 p.onMessage = { m -> if (m.type == Wire.PAIR) main.post { linkPair(s, p, m.kv()) } }
                 p.onClosed = {}
                 return@LinkServer

@@ -57,23 +57,32 @@ class Pairing(private val store: Store, private val clock: () -> Long = System::
      * while pairing is locked and after [DEVICE_LOCKOUTS] lockouts. The TV's own request ([fromDevice] false) always
      * shows one: it ends a lock.
      */
-    fun showPin(reason: String, fromDevice: Boolean = false): String? {
+    fun showPin(reason: String, fromDevice: Boolean = false): String? = showPinFor(reason, fromDevice).pin
+
+    /** What [showPinFor] did: the code the TV shows now (null: none), and whether it was made by this call. */
+    class Shown(val pin: String?, val isNew: Boolean) {
+        /** For the HELLO_ACK of an unpaired device ([Wire.PinCode]). */
+        val wireValue: String get() = when { pin == null -> Wire.PinCode.NONE; isNew -> Wire.PinCode.NEW; else -> Wire.PinCode.SAME }
+    }
+
+    /** [showPin], also saying whether the code is new or one that was already showing. */
+    fun showPinFor(reason: String, fromDevice: Boolean = false): Shown {
         val shown: String
         synchronized(lock) {
             val now = clock()
             if (fromDevice) {
-                if (now < lockedUntil || lockouts >= DEVICE_LOCKOUTS) return null
+                if (now < lockedUntil || lockouts >= DEVICE_LOCKOUTS) return Shown(null, false)
             } else {
                 lockedUntil = 0; lockouts = 0   // someone at the TV asks: whoever was guessing is shut out again
             }
             val cur = pin?.takeIf { now < pinUntil }
-            if (cur != null) return cur
-            if (fromDevice && now - lastShown < KNOCK_MS) return null
+            if (cur != null) return Shown(cur, false)
+            if (fromDevice && now - lastShown < KNOCK_MS) return Shown(null, false)
             shown = (random.nextInt(900_000) + 100_000).toString()
             pin = shown; pinUntil = now + PIN_MS; tries = 0; lastShown = now
         }
         onPin(shown, reason)
-        return shown
+        return Shown(shown, true)
     }
 
     fun hidePin() {

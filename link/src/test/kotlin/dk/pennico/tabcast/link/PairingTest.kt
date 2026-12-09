@@ -145,6 +145,26 @@ class PairingTest {
         assertTrue("$pins PINs", pins <= Pairing.DEVICE_LOCKOUTS)
     }
 
+    /** The TV tells an unpaired device whether the code it shows was made for it just now, was already showing, or none. */
+    @Test fun showPinForSaysWhetherTheCodeIsNew() {
+        val first = p.showPinFor("a device", fromDevice = true)
+        assertTrue(first.isNew)
+        assertEquals(Wire.PinCode.NEW, first.wireValue)
+        val again = p.showPinFor("again", fromDevice = true)
+        assertEquals(first.pin, again.pin)
+        assertEquals(Wire.PinCode.SAME, again.wireValue)
+        now += Pairing.PIN_MS + 1
+        val tv = p.showPinFor("Pair a device")                 // the TV's own button: a new code
+        assertEquals(Wire.PinCode.NEW, tv.wireValue)
+        assertEquals(Wire.PinCode.SAME, p.showPinFor("a device", fromDevice = true).wireValue)
+        lockOut()
+        val locked = p.showPinFor("a device", fromDevice = true)
+        assertNull(locked.pin)
+        assertEquals(Wire.PinCode.NONE, locked.wireValue)
+        now += Pairing.LOCK_MS + 1
+        assertEquals(Wire.PinCode.NEW, p.showPinFor("a device", fromDevice = true).wireValue)
+    }
+
     @Test fun tokensSurviveARestart() {
         val r = p.pair(p.showPin("x")!!, "Tab S2", "tablet") as Pairing.Result.Ok
         val again = Pairing(store, { now })
@@ -206,6 +226,25 @@ class LinkPairingTest {
         while (cmds.isEmpty() && System.currentTimeMillis() < end) Thread.sleep(10)
         assertEquals(listOf("pause"), cmds)
         assertNotNull(paired)
+    }
+
+    /** Only an unpaired device gets the extra HELLO_ACK keys, and they can't add what only a paired one may see. */
+    @Test fun unpairedAckKeysGoOnlyToUnpairedDevices() {
+        val store = object : Pairing.Store { override fun load() = emptyList<Pairing.Device>(); override fun save(devices: List<Pairing.Device>) {} }
+        val pairing = Pairing(store)
+        val token = (pairing.pair(pairing.showPin("setup")!!, "tablet", "tablet") as Pairing.Result.Ok).token
+        val server = LinkServer(0, "tv", helloAck = { mapOf("name" to "TV") }, isAuthorized = { pairing.check(it["token"]) != null },
+            unpairedAck = { mapOf(Wire.PinCode.KEY to Wire.PinCode.SAME, "name" to "leak", "paired" to true) }) { }
+        server.start(); servers += server
+        val unpaired = LinkClient.connect("127.0.0.1", server.localPort, mapOf("name" to "B"))
+        assertEquals(Wire.PinCode.SAME, unpaired.hello[Wire.PinCode.KEY])
+        assertNull(unpaired.hello["name"])
+        assertEquals("false", unpaired.hello["paired"])
+        unpaired.close()
+        val paired = LinkClient.connect("127.0.0.1", server.localPort, mapOf("name" to "A", "token" to token))
+        assertNull(paired.hello[Wire.PinCode.KEY])
+        assertEquals("TV", paired.hello["name"])
+        paired.close()
     }
 }
 

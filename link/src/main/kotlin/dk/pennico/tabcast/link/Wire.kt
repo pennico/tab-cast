@@ -66,7 +66,8 @@ object Wire {
     /**
      * kv: name, app, screen, paired (true/false), acks=1 (0.3.3), files=1 + free (bytes, 0.4.0), mirror=1 (0.5.0),
      * codecs (0.6: e.g. vp8,h264,hevc). To a device that isn't paired the TV leaves out name, app, screen and free
-     * ([LinkServer.PAIRED_ONLY_ACK_KEYS]); the tablet then uses the name it found the TV under.
+     * ([LinkServer.PAIRED_ONLY_ACK_KEYS]); the tablet then uses the name it found the TV under. To such a device a newer
+     * TV also says what its connect did to the pairing code ([PinCode], optional: older TVs leave it out).
      */
     const val HELLO_ACK = 101
     const val KEYFRAME = 102     // mirroring: the TV needs a key frame
@@ -79,6 +80,18 @@ object Wire {
     const val PAIR_RESULT = 108
     const val ACK = 109          // kv id: the CMD with that id was carried out (0.3.3; HELLO_ACK says acks=1)
     const val REPORT = 110       // 0.5.0: answer to CMD report: the TV's state and log as text (the tablet saves it)
+
+    /**
+     * HELLO_ACK key [KEY] for a device that isn't paired: [NEW] the TV shows a code made for this connect (a code typed
+     * before it is an old one), [SAME] it shows a code that was already showing (made earlier for this device or by
+     * "Pair a device" on the TV), [NONE] it shows none (pairing locked, or only the TV's own button shows one).
+     */
+    object PinCode {
+        const val KEY = "code"
+        const val NEW = "new"
+        const val SAME = "same"
+        const val NONE = "none"
+    }
 
     /** CMD names. */
     object Cmd {

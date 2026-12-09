@@ -231,7 +231,8 @@ class Peer(private val socket: Socket, val name: String) {
  * The TV side: listens on [port], takes a connection only after the magic bytes and a HELLO (within
  * [HANDSHAKE_MS] for the whole handshake). Port scans and stray connections never touch the open link. A paired tablet
  * ([isAuthorized] on its HELLO) replaces the previous one; an unpaired one is only handed to [onConnected] to pair
- * ([promote] after a valid PIN) and never pushes the paired tablet out.
+ * ([promote] after a valid PIN) and never pushes the paired tablet out. Its HELLO_ACK also carries [unpairedAck]'s keys
+ * (called before the answer goes out: the TV shows its pairing code there and says whether it is new, [Wire.PinCode]).
  *
  * Before pairing a device gets little: at most [MAX_HANDSHAKES] handshakes and [MAX_UNPAIRED] unpaired links at a
  * time (more are refused), [MAX_HANDSHAKES_PER_ADDRESS] and [MAX_UNPAIRED_PER_ADDRESS] of them from one device (its
@@ -243,6 +244,7 @@ class Peer(private val socket: Socket, val name: String) {
 class LinkServer(private val port: Int = Wire.PORT, private val name: String = "tv",
                  private val helloAck: (Map<String, String>) -> Map<String, Any?>,
                  private val isAuthorized: (Map<String, String>) -> Boolean = { true },
+                 private val unpairedAck: (Peer) -> Map<String, Any?> = { emptyMap() },
                  private val onConnected: (Peer) -> Unit) {
     /** Where the addresses paired devices connected from are kept (TV: SharedPreferences), newest first. */
     interface KnownStore {
@@ -395,7 +397,9 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
                     unpaired[p] = clockMs()
                 }
             }
-            val ack = helloAck(hello).filterKeys { ok || it !in PAIRED_ONLY_ACK_KEYS } + ("paired" to ok)
+            // An unpaired device also gets [unpairedAck]'s keys (the TV shows its code there, before answering).
+            val extra = if (ok) emptyMap() else unpairedAck(p).filterKeys { it !in PAIRED_ONLY_ACK_KEYS }
+            val ack = helloAck(hello).filterKeys { ok || it !in PAIRED_ONLY_ACK_KEYS } + extra + ("paired" to ok)
             val out = c.getOutputStream()
             Wire.writeMagic(out)
             val dout = DataOutputStream(out)
