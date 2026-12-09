@@ -42,8 +42,16 @@ class FilterEngine internal constructor(
     /**
      * One request: its URL, the type (see [T]), the page it belongs to and, when known, the frame that made it (its
      * Referer). The frame only widens exceptions (see the class comment).
+     *
+     * It carries the matching budget ([STEP_BUDGET]) that [check] and [redirectFor] share, so one request costs at
+     * most that much however long its URL is. Use a Request from one thread at a time.
      */
     class Request(val url: String, val type: Int, pageUrl: String, frameUrl: String? = null) {
+        /** Matching steps this request may still take. */
+        internal var stepsLeft: Long = STEP_BUDGET
+        /** The budget ran out: a rule may have been left unchecked, so nothing about this request is certain. */
+        var gaveUp: Boolean = false
+            internal set
         val lower: String = url.lowercase()
         internal val hostStart: Int
         internal val hostEnd: Int
@@ -73,14 +81,24 @@ class FilterEngine internal constructor(
 
     enum class Verdict { NONE, BLOCK, ALLOW }
 
-    /** Should this request be blocked at [level]? Standard blocks cross-site requests only, like Brave's default. */
+    /**
+     * Should this request be blocked at [level]? Standard blocks cross-site requests only, like Brave's default. When
+     * the request's matching budget runs out (a long crafted URL) before the answer is certain, the answer is
+     * [Verdict.NONE]: a budget stop never blocks.
+     */
     fun check(r: Request, level: Level): Verdict {
         if (level == Level.OFF) return Verdict.NONE
         if (level == Level.STANDARD && !r.thirdParty) return Verdict.NONE
         val b = find(block, r, exception = false) { block.flags[it] and F_REDIRECT_ONLY == 0 }
         if (b < 0) return Verdict.NONE
         if (block.flags[b] and F_IMPORTANT != 0) return Verdict.BLOCK
-        return if (find(allow, r, exception = true) { true } >= 0) Verdict.ALLOW else Verdict.BLOCK
+        if (r.gaveUp) return Verdict.NONE
+        val a = find(allow, r, exception = true) { true }
+        return when {
+            a >= 0 -> Verdict.ALLOW
+            r.gaveUp -> Verdict.NONE
+            else -> Verdict.BLOCK
+        }
     }
 
     /**
@@ -88,6 +106,7 @@ class FilterEngine internal constructor(
      * an error (an empty script, a transparent GIF, …), or null for a plain block.
      */
     fun redirectFor(r: Request): Redirect? {
+        // shares what is left of the request's budget; when it runs out, the block stays a plain block
         val id = find(block, r, exception = false) { block.flags[it] and F_RESOURCE != 0 }
         return if (id < 0) null else Redirect.ofFlags(block.flags[id])
     }
@@ -110,8 +129,8 @@ class FilterEngine internal constructor(
     fun blocksDocument(url: String, fromPage: String): Boolean {
         val r = Request(url, T.DOCUMENT, fromPage)
         val b = find(block, r, exception = false) { id -> block.flags[id] and T.DOCUMENT != 0 && block.flags[id] and F_REDIRECT_ONLY == 0 }
-        if (b < 0) return false
-        return find(allow, r, exception = true) { id -> allow.flags[id] and T.DOCUMENT != 0 } < 0
+        if (b < 0 || r.gaveUp && block.flags[b] and F_IMPORTANT == 0) return false
+        return find(allow, r, exception = true) { id -> allow.flags[id] and T.DOCUMENT != 0 } < 0 && !r.gaveUp
     }
 
     /** Is the host (or a parent) on a host list as a plain `||host^` rule (the Cast list hides those). */
@@ -181,7 +200,8 @@ class FilterEngine internal constructor(
 
     /**
      * First filter of [idx] matching [r] and [accept], or -1. Important block filters are returned first. [exception]:
-     * [idx] holds exceptions (they also match on the requesting frame and on any type the request may be).
+     * [idx] holds exceptions (they also match on the requesting frame and on any type the request may be). Stops early
+     * when the request's budget runs out ([Request.gaveUp]).
      */
     private inline fun find(idx: NetIndex, r: Request, exception: Boolean, typeCheck: Boolean = true, accept: (Int) -> Boolean): Int {
         var found = -1
@@ -190,6 +210,7 @@ class FilterEngine internal constructor(
         for (s in Domains.suffixStarts(host)) {
             var id = idx.lookupHost(Domains.hash(host, s))
             while (id >= 0) {
+                if (r.gaveUp) return found
                 if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
                     if (idx.flags[id] and F_IMPORTANT != 0) return id
                     if (found < 0) found = id
@@ -211,6 +232,7 @@ class FilterEngine internal constructor(
             if (!(seen ?: SlotSet().also { seen = it }).add(slot)) continue
             val end = idx.tokStart[slot] + idx.tokCount[slot]
             for (k in idx.tokStart[slot] until end) {
+                if (r.gaveUp) return found
                 val id = idx.tokIds[k]
                 if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
                     if (idx.flags[id] and F_IMPORTANT != 0) return id
@@ -220,6 +242,7 @@ class FilterEngine internal constructor(
         }
         // 3. the few rules without a usable token
         for (id in idx.untok) {
+            if (r.gaveUp) return found
             if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
                 if (idx.flags[id] and F_IMPORTANT != 0) return id
                 if (found < 0) found = id
@@ -229,6 +252,9 @@ class FilterEngine internal constructor(
     }
 
     private fun matches(idx: NetIndex, id: Int, r: Request, typeCheck: Boolean, exception: Boolean): Boolean {
+        // every rule looked at costs a step, also one its type or domains rule out
+        r.stepsLeft -= Pattern.RULE
+        if (r.stepsLeft < 0) { r.gaveUp = true; return false }
         val f = idx.flags[id]
         if (typeCheck && !typeOk(f, r.type, exception)) return false
         val ref = idx.domRef[id]
@@ -240,7 +266,10 @@ class FilterEngine internal constructor(
         val len = idx.patLen[id]
         if (len < 0) return true // plain host rule: the host lookup was the match
         val text = if (f and F_MATCH_CASE != 0) r.url else r.lower
-        return Pattern.matches(pool, idx.patOff[id], len, f, text, r.hostStart, r.hostEnd)
+        val res = Pattern.scan(pool, idx.patOff[id], len, f, text, r.hostStart, r.hostEnd, r.stepsLeft)
+        r.stepsLeft -= res ushr 2
+        if (res and 3L == Pattern.GAVE_UP) { r.gaveUp = true; return false }
+        return res and 3L == Pattern.MATCH
     }
 
     private fun partyOk(f: Int, thirdParty: Boolean) =
@@ -286,6 +315,12 @@ class FilterEngine internal constructor(
         /** Bits 22-25: the [Redirect] resource of a redirect rule (its ordinal + 1), 0 for none. */
         internal const val RESOURCE_SHIFT = 22
         const val F_RESOURCE = 0xF shl RESOURCE_SHIFT
+
+        /**
+         * Matching steps one request may take over all its rules (see [Pattern.scan]; a few ms on a phone-class
+         * core). Everyday URLs take a small part of it; only long crafted ones get near it.
+         */
+        const val STEP_BUDGET = 1L shl 26
 
         const val PAGE_ALLOWED = 1
         const val PAGE_GENERICHIDE = 2
@@ -436,23 +471,33 @@ enum class Redirect(val mime: String, private val body: ByteArray, vararg val na
  *
  * Linear: the parts between stars are matched left to right, each at its first place after the previous one. That
  * is enough because every part but the pattern's last character takes a fixed number of characters, so an earlier
- * place never leaves less to match. A step cap ([MAX_STEPS]) bounds it on any URL; past it the rule doesn't match.
+ * place never leaves less to match. Every character looked at costs steps; past the given budget the scan gives up
+ * ([GAVE_UP]), and the request's other rules share what is left of the budget ([FilterEngine.STEP_BUDGET]).
  */
 internal object Pattern {
-    /** Characters compared at most for one rule against one URL (~1 ms); a URL that needs more doesn't match. */
-    const val MAX_STEPS = 1 shl 20
-
     private fun sep(c: Char) = !(c.isLetterOrDigit() || c == '_' || c == '-' || c == '.' || c == '%')
 
+    /** Does the pattern match, with no step limit to speak of (tests and tools). */
     fun matches(p: ByteArray, o: Int, n: Int, flags: Int, s: String, hostStart: Int, hostEnd: Int): Boolean =
-        scan(p, o, n, flags, s, hostStart, hostEnd, MAX_STEPS) and 3L == MATCH
+        scan(p, o, n, flags, s, hostStart, hostEnd, Long.MAX_VALUE / 8) and 3L == MATCH
 
     const val NO_MATCH = 0L
     const val MATCH = 1L
     const val GAVE_UP = 2L
 
-    /** [MATCH], [NO_MATCH] or [GAVE_UP] in the low 2 bits, the steps taken above them (for tests). */
-    fun scan(p: ByteArray, o: Int, n: Int, flags: Int, s: String, hostStart: Int, hostEnd: Int, maxSteps: Int): Long {
+    /**
+     * Steps, roughly in time: a character skipped over while looking for where a part may start (a fast string search)
+     * costs [SKIP], a character compared [COMPARE], a rule looked at [RULE].
+     */
+    const val SKIP = 1L
+    const val COMPARE = 8L
+    const val RULE = 64L
+
+    /**
+     * [MATCH], [NO_MATCH] or [GAVE_UP] in the low 2 bits, the steps taken above them: every character of the URL
+     * looked at counts, also while looking for where a part may start.
+     */
+    fun scan(p: ByteArray, o: Int, n: Int, flags: Int, s: String, hostStart: Int, hostEnd: Int, maxSteps: Long): Long {
         if (n == 0) return MATCH
         val end = o + n
         val first = star(p, o, end)
@@ -462,20 +507,31 @@ internal object Pattern {
         val c0 = p[o].toInt().toChar()
         var pos: Int
         var limit: Int
+        val anchorHost = flags and FilterEngine.F_ANCHOR_HOST != 0
+        val anchorStart = flags and FilterEngine.F_ANCHOR_START != 0
         when {
-            flags and FilterEngine.F_ANCHOR_HOST != 0 -> { pos = hostStart; limit = hostEnd - 1 }
-            flags and FilterEngine.F_ANCHOR_START != 0 -> { pos = 0; limit = 0 }
+            anchorHost -> { pos = hostStart; limit = hostEnd - 1 }
+            anchorStart -> { pos = 0; limit = 0 }
             else -> { pos = 0; limit = s.length }
         }
+        // an unanchored part starting with a plain character: jump to its next place (the skipped characters count)
+        val jump = !anchorHost && !anchorStart && first != o && c0 != '^'
         var at = -1
         while (pos <= limit) {
+            if (jump) {
+                val nx = s.indexOf(c0, pos)
+                steps += ((if (nx < 0) s.length else nx) - pos).toLong() * SKIP
+                if (nx < 0) break
+                pos = nx
+            }
+            steps += COMPARE
+            if (steps > maxSteps) return steps shl 2 or GAVE_UP
             val okStart = when {
-                flags and FilterEngine.F_ANCHOR_HOST != 0 -> pos == hostStart || s[pos - 1] == '.'
-                flags and FilterEngine.F_ANCHOR_START != 0 -> true
-                else -> first == o || c0 == '^' || (pos < s.length && s[pos] == c0)
+                anchorHost -> pos == hostStart || s[pos - 1] == '.'
+                else -> true // the jump found c0 there, or the part starts with '^' or a star
             }
             if (okStart) {
-                steps += first - o + 1
+                steps += (first - o).toLong() * COMPARE
                 if (steps > maxSteps) return steps shl 2 or GAVE_UP
                 val e = seg(p, o, first, end, s, pos)
                 if (e >= 0) {
@@ -498,14 +554,19 @@ internal object Pattern {
             var q = at
             var found = -1
             while (q <= s.length) {
-                if (c == '^' || (q < s.length && s[q] == c)) {
-                    steps += b - a + 1
-                    if (steps > maxSteps) return steps shl 2 or GAVE_UP
-                    val e = seg(p, a, b, end, s, q)
-                    if (e >= 0 && (!last || !anchorEnd || e == s.length)) { found = e; break }
+                if (c != '^') {
+                    val nx = s.indexOf(c, q)
+                    steps += ((if (nx < 0) s.length else nx) - q).toLong() * SKIP
+                    if (nx < 0) break
+                    q = nx
                 }
+                steps += (b - a).toLong() * COMPARE
+                if (steps > maxSteps) return steps shl 2 or GAVE_UP
+                val e = seg(p, a, b, end, s, q)
+                if (e >= 0 && (!last || !anchorEnd || e == s.length)) { found = e; break }
                 q++
             }
+            if (steps > maxSteps) return steps shl 2 or GAVE_UP
             if (found < 0) return steps shl 2 or NO_MATCH
             if (last) return steps shl 2 or MATCH
             at = found

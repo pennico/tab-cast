@@ -115,11 +115,11 @@ class ListRulesTest {
         for (reps in listOf(10, 20, 40, 80, 400)) {
             val url = ("https://img.example.net/?p=%2Fx" + "&h=https%3A%2F%2Fa&r=&sid=1&qs=2".repeat(reps) + "&end=1").lowercase()
             val hr = Domains.hostRange(url)
-            val miss = Pattern.scan(p, o, n, flags, url, hr.first, hr.last + 1, Pattern.MAX_STEPS)
+            val miss = Pattern.scan(p, o, n, flags, url, hr.first, hr.last + 1, FilterEngine.STEP_BUDGET)
             assertEquals(Pattern.NO_MATCH, miss and 3L)
-            // steps grow with the URL, not exponentially: a few per character
-            assertTrue("${miss ushr 2} steps for ${url.length} chars", miss ushr 2 < 4L * url.length)
-            val hit = Pattern.scan(p, o, n, flags, "$url&cid=1", hr.first, hr.last + 1, Pattern.MAX_STEPS)
+            // steps grow with the URL, not exponentially: a few compares per character
+            assertTrue("${miss ushr 2} steps for ${url.length} chars", miss ushr 2 < 4L * Pattern.COMPARE * url.length)
+            val hit = Pattern.scan(p, o, n, flags, "$url&cid=1", hr.first, hr.last + 1, FilterEngine.STEP_BUDGET)
             assertEquals(Pattern.MATCH, hit and 3L)
         }
         // the whole engine on them (first party, Aggressive), also a 13 kB one: a generous bound (tens of ms here), the
@@ -144,7 +144,7 @@ class ListRulesTest {
         assertTrue(set.add(1))
     }
 
-    /** A URL that needs more than the step cap doesn't match (instead of stalling the page's loading). */
+    /** A URL that needs more than the step budget doesn't match (instead of stalling the page's loading). */
     @Test fun matcherGivesUp() {
         val one = only("/a*b*c*d*e^")
         var pat: Triple<ByteArray, Int, Int>? = null
@@ -153,8 +153,108 @@ class ListRulesTest {
         val (p, o, n) = pat!!
         val url = "https://x.example/" + "a/b/c/d/".repeat(50) + "e/"
         val hr = Domains.hostRange(url)
-        assertEquals(Pattern.MATCH, Pattern.scan(p, o, n, flags, url, hr.first, hr.last + 1, Pattern.MAX_STEPS) and 3L)
+        assertEquals(Pattern.MATCH, Pattern.scan(p, o, n, flags, url, hr.first, hr.last + 1, FilterEngine.STEP_BUDGET) and 3L)
         assertEquals(Pattern.GAVE_UP, Pattern.scan(p, o, n, flags, url, hr.first, hr.last + 1, 10) and 3L)
+    }
+
+    /** Characters skipped while looking for where a part may start count as steps too. */
+    @Test fun skippedCharactersCount() {
+        val one = only("/zq-ad*x")
+        var pat: Triple<ByteArray, Int, Int>? = null
+        var flags = 0
+        one.forEachPattern { p, o, n, f -> pat = Triple(p, o, n); flags = f }
+        val (p, o, n) = pat!!
+        val url = "https://img.example.net/" + "a".repeat(100_000) + "/zq-ad/x"
+        val hr = Domains.hostRange(url)
+        val all = Pattern.scan(p, o, n, flags, url, hr.first, hr.last + 1, FilterEngine.STEP_BUDGET)
+        assertEquals(Pattern.MATCH, all and 3L)
+        assertTrue("${all ushr 2} steps for ${url.length} chars", all ushr 2 >= (url.length - 10) * Pattern.SKIP)
+        assertEquals(Pattern.GAVE_UP, Pattern.scan(p, o, n, flags, url, hr.first, hr.last + 1, 1000) and 3L)
+        // the same for a later part
+        val later = only("/ad/*zq-x")
+        later.forEachPattern { pp, oo, nn, f ->
+            val u2 = "https://img.example.net/ad/" + "b".repeat(100_000) + "zq-x"
+            val h2 = Domains.hostRange(u2)
+            assertEquals(Pattern.MATCH, Pattern.scan(pp, oo, nn, f, u2, h2.first, h2.last + 1, FilterEngine.STEP_BUDGET) and 3L)
+            assertEquals(Pattern.GAVE_UP, Pattern.scan(pp, oo, nn, f, u2, h2.first, h2.last + 1, 1000) and 3L)
+        }
+    }
+
+    /** A long URL made of pieces of real list rules (each piece matches a token's rules) costs one budget per request. */
+    private fun crafted(size: Int): String {
+        val pats = ArrayList<String>()
+        for (f in dir.listFiles { f -> f.name.endsWith(".txt") && f.name != "lists.txt" }!!.sortedBy { it.name }) for (l in f.readLines()) {
+            if (l.length <= 6 || l.startsWith("!") || l.startsWith("@@") || l.startsWith("|") || l.contains("#")) continue
+            val p = l.substringBefore('$')
+            if (p.startsWith("/") && p.endsWith("/")) continue
+            pats += p.replace("*", "").replace("^", "").dropLast(1)
+        }
+        val sb = StringBuilder("https://img.example.net/x?")
+        var i = 0
+        while (sb.length < size) sb.append(pats[i++ % pats.size]).append('&')
+        return sb.toString()
+    }
+
+    @Test fun longCraftedUrlStaysWithinOneBudget() {
+        val lists = engine // built before the clock starts
+        val url = crafted(100_000)
+        val t0 = System.nanoTime()
+        val r = FilterEngine.Request(url, T.IMAGE, "https://img.example.net/page")
+        val v = lists.check(r, AGGRESSIVE)
+        val red = lists.redirectFor(r)
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        println("ADBLOCK ${url.length} chars of rule pieces: $v, ${FilterEngine.STEP_BUDGET - r.stepsLeft} steps, $ms ms")
+        // the whole request (block pass, exception pass, redirect) stopped at the budget, and a stop never blocks
+        assertTrue("gave up", r.gaveUp)
+        assertEquals(NONE, v)
+        assertNull(red)
+        assertTrue("${FilterEngine.STEP_BUDGET - r.stepsLeft} steps", r.stepsLeft > -url.length)
+        // a generous bound (a few ms here; it took about 2 s before the budget was per request)
+        assertTrue("$ms ms", ms < 1000)
+    }
+
+    /** When the exception pass runs out of budget after a block was found, the request passes. */
+    @Test fun budgetStopNeverBlocks() {
+        val exceptions = (0 until 3000).map { "@@/ex$it-*/zz^\$script,document" }
+        val e = only("||ads.example.net^", "||pop.example.net^\$document", "||strong.example.net^\$important", *exceptions.toTypedArray())
+        val q = (0 until 3000).joinToString("&") { "ex$it-=1" } + "&" + "y".repeat(20_000) + "&zz"
+        val page = "https://news.example.org/"
+        val r = FilterEngine.Request("https://ads.example.net/a.js?$q", T.SCRIPT, page)
+        assertEquals(NONE, e.check(r, STANDARD))
+        assertTrue("gave up", r.gaveUp)
+        // an important block needs no exception pass
+        assertEquals(BLOCK, e.check(FilterEngine.Request("https://strong.example.net/a.js?$q", T.SCRIPT, page), STANDARD))
+        // a short URL to the same host: blocked as before
+        assertEquals(BLOCK, e.check(FilterEngine.Request("https://ads.example.net/a.js?ex1-=1", T.SCRIPT, page), STANDARD))
+        assertEquals(ALLOW, e.check(FilterEngine.Request("https://ads.example.net/ex1-/zz/", T.SCRIPT, page), STANDARD))
+        // the same for a navigation to an ad page
+        assertFalse("long navigation", e.blocksDocument("https://pop.example.net/a.html?$q", page))
+        assertTrue("short navigation", e.blocksDocument("https://pop.example.net/a.html", page))
+    }
+
+    /** Everyday URLs, long tracking ones included, stay far below the budget. */
+    @Test fun everydayUrlsStayFarBelowTheBudget() {
+        val track = "https://www.google-analytics.com/g/collect?v=2&tid=G-ABC123&gtm=45je&_p=1&cid=1.2&ul=en-us&sr=1920x1080" +
+            "&dl=" + java.net.URLEncoder.encode("https://news.example.org/a/" + "long-article-title-".repeat(20) + "?utm_source=x&utm_medium=y", "UTF-8") +
+            "&dt=" + "Article%20title%20".repeat(40) + "&en=page_view&_ee=1&ep.content_group=news&" + "ep.x=1&".repeat(100)
+        val urls = listOf(
+            "https://securepubads.g.doubleclick.net/gampad/ads?iu=/1/x&sz=300x250&url=https%3A%2F%2Fnews.example.org%2F" + "&cust_params=a%3D1".repeat(60),
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1",
+            "https://cdn.example-cdn.net/static/js/chunk-12.min.js?v=12", "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+            "https://video.example.com/hls/seg-0001.ts?token=" + "a1b2c3".repeat(200), track,
+        )
+        var most = 0L
+        for (u in urls) {
+            for (t in listOf(T.SCRIPT, T.XHR, T.IMAGE, T.MEDIA_OR_XHR)) {
+                val r = FilterEngine.Request(u, t, "https://news.example.org/")
+                engine.check(r, AGGRESSIVE)
+                engine.redirectFor(r)
+                assertFalse(u, r.gaveUp)
+                most = maxOf(most, FilterEngine.STEP_BUDGET - r.stepsLeft)
+            }
+        }
+        println("ADBLOCK everyday URLs: at most $most steps")
+        assertTrue("$most steps", most < FilterEngine.STEP_BUDGET / 16)
     }
 
     /** The linear matcher answers like the plain recursive one on every pattern of the shipped lists. */
