@@ -74,7 +74,7 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
     private val diagSeen: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val probeSem = Semaphore(3)
     // Frames' reply channels (main thread): the main frame's, the playing frame's, and every frame's (for commands to
-    // all frames; a page with very many frames gets its first [MAX_FRAMES]).
+    // all frames; a page with very many frames keeps the [MAX_FRAMES] that spoke last, plus the main and playing ones).
     private var topReply: JavaScriptReplyProxy? = null
     private var playingReply: JavaScriptReplyProxy? = null
     private val replies = LinkedHashSet<JavaScriptReplyProxy>()
@@ -289,6 +289,18 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
     @Volatile internal var playingFrame: String? = null
         private set
 
+    /** Keeps [reply] as the newest frame channel; past [MAX_FRAMES] the oldest other than the main and playing go. */
+    private fun remember(reply: JavaScriptReplyProxy) {
+        replies.remove(reply)
+        replies += reply
+        if (replies.size <= MAX_FRAMES) return
+        val it = replies.iterator()
+        while (it.hasNext()) {
+            val p = it.next()
+            if (p !== topReply && p !== playingReply) { it.remove(); return }
+        }
+    }
+
     private fun forgetFrames() {
         topReply = null; playingReply = null; playingFrame = null
         replies.clear()
@@ -315,7 +327,13 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         // player commands go to: an ad frame (about:blank, srcdoc, sandboxed) can't take the page's or a player's.
         if (reply != null) {
             if (source?.isMainFrame == true) topReply = reply
-            if (replies.size < MAX_FRAMES) replies += reply
+            remember(reply)
+            // The playing frame loaded a new document (next episode, a reload): its new channel takes the commands.
+            // Only a frame whose own origin is known (or the main frame) can; about:blank, srcdoc and sandboxed can't.
+            if (source != null && playingFrame != null && playingReply !== reply) {
+                val key = JsEvent.frameKey(source.origin, source.isMainFrame, parsed.frameUrl)
+                if (key == playingFrame && (source.isMainFrame || Urls.isHttp(key))) playingReply = reply
+            }
         }
         if (e.type == "play") {
             val key = if (source != null) JsEvent.frameKey(source.origin, source.isMainFrame, parsed.frameUrl)
@@ -362,8 +380,11 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
 
     /** Ask every frame to rescan (before opening the Cast list) or to pause its videos (after casting). */
     fun command(cmd: String) {
-        for (p in replies) try { p.postMessage(cmd) } catch (_: Exception) {}
-        if (replies.isEmpty()) web.evaluateJavascript("window.__tabcastCommand && window.__tabcastCommand(${JSONObject.quote(cmd)})", null)
+        val to = LinkedHashSet(replies)
+        topReply?.let { to += it }
+        playingReply?.let { to += it }
+        for (p in to) try { p.postMessage(cmd) } catch (_: Exception) {}
+        if (to.isEmpty()) web.evaluateJavascript("window.__tabcastCommand && window.__tabcastCommand(${JSONObject.quote(cmd)})", null)
     }
 
     /** A player command (play, toggle, seek:<s>, seekby:<s>) for the frame whose video played last, else every frame. */

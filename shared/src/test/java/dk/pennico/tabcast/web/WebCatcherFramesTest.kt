@@ -102,6 +102,92 @@ class WebCatcherFramesTest {
         assertEquals("https://cdn.example/film.m3u8", c.session.ranked().first().url)
     }
 
+    /** An ad-heavy page: after many frames spoke, a player inserted late still gets "pause" and the scan request. */
+    @Test fun lateFrameGetsCommandsOnAPageWithManyFrames() {
+        val c = catcher()
+        val top = Frame()
+        c.post("""{"t":"page","frame":"$page","top":true}""", top, "https://site.example", true)
+        val ads = List(70) { Frame() }
+        ads.forEachIndexed { i, f ->
+            c.post("""{"t":"page","frame":"https://ads$i.example/slot","top":false}""", f, "https://ads$i.example", false)
+        }
+        val player = Frame()
+        c.post("""{"t":"page","frame":"https://player.example/embed/1","top":false}""", player, "https://player.example", false)
+        c.post("""{"t":"play","url":"https://cdn.example/film.m3u8","frame":"https://player.example/embed/1","top":false}""",
+            player, "https://player.example", false)
+        c.command("pause")
+        assertEquals(listOf("pause"), player.got)
+        assertEquals(listOf("pause"), top.got)
+        assertEquals(listOf("pause"), ads.last().got)
+        // the frames that spoke first make room (the list stays bounded)
+        assertTrue(ads.first().got.isEmpty())
+    }
+
+    /** The main frame and the playing frame keep their channels however many frames come after them. */
+    @Test fun playingFrameKeepsCommandsWhenManyFramesFollow() {
+        val c = catcher()
+        val top = Frame()
+        val player = Frame()
+        c.post("""{"t":"page","frame":"$page","top":true}""", top, "https://site.example", true)
+        c.post("""{"t":"play","url":"https://cdn.example/film.m3u8","frame":"https://player.example/embed/1","top":false}""",
+            player, "https://player.example", false)
+        repeat(130) { i ->
+            c.post("""{"t":"page","frame":"https://ads$i.example/slot","top":false}""", Frame(), "https://ads$i.example", false)
+        }
+        c.command("pause")
+        assertEquals(listOf("pause"), player.got)
+        assertEquals(listOf("pause"), top.got)
+    }
+
+    /** The playing frame loads a new document (next episode, a reload): player commands go to the new document. */
+    @Test fun playingFrameNewDocumentTakesTheCommands() {
+        val c = catcher()
+        val top = Frame()
+        val first = Frame()
+        val next = Frame()
+        c.post("""{"t":"page","frame":"$page","top":true}""", top, "https://site.example", true)
+        c.post("""{"t":"play","url":"https://cdn.example/film.m3u8","frame":"https://player.example/embed/1","top":false}""",
+            first, "https://player.example", false)
+        c.post("""{"t":"page","frame":"https://player.example/embed/2","top":false}""", next, "https://player.example", false)
+        c.commandPlaying("toggle")
+        assertEquals(listOf("toggle"), next.got)
+        assertTrue(first.got.isEmpty())
+        c.maximizeInPage()
+        assertEquals(listOf("toggle", "maximize"), next.got)
+        assertEquals(listOf("maximize:https://player.example"), top.got)
+    }
+
+    /** A blank, srcdoc or sandboxed frame never takes the playing frame's channel by sending something. */
+    @Test fun inheritingOrSandboxedFramesDontTakeThePlayingChannel() {
+        val c = catcher()
+        val player = Frame()
+        val srcdoc = Frame()
+        val sandboxed = Frame()
+        val other = Frame()
+        c.post("""{"t":"play","url":"https://cdn.example/film.m3u8","frame":"https://player.example/embed/1","top":false}""",
+            player, "https://player.example", false)
+        c.post("""{"t":"page","frame":"about:srcdoc","top":false}""", srcdoc, "https://player.example", false)
+        c.post("""{"t":"page","frame":"https://player.example/embed/1","top":false}""", sandboxed, "null", false)
+        c.post("""{"t":"page","frame":"https://player.example/embed/1","top":false}""", other, "https://other.example", false)
+        c.commandPlaying("toggle")
+        assertEquals(listOf("toggle"), player.got)
+        assertTrue(srcdoc.got.isEmpty() && sandboxed.got.isEmpty() && other.got.isEmpty())
+    }
+
+    /** The main page plays and reloads itself to the same address: its new document gets the player commands. */
+    @Test fun reloadedMainFrameTakesTheCommands() {
+        val c = catcher()
+        val first = Frame()
+        val next = Frame()
+        val ad = Frame()
+        c.post("""{"t":"play","url":"https://cdn.example/film.mp4","frame":"$page","top":true}""", first, "https://site.example", true)
+        c.post("""{"t":"page","frame":"about:blank","top":false}""", ad, "https://site.example", false)
+        c.post("""{"t":"page","frame":"$page","top":true}""", next, "https://site.example", true)
+        c.commandPlaying("toggle")
+        assertEquals(listOf("toggle"), next.got)
+        assertTrue(first.got.isEmpty() && ad.got.isEmpty())
+    }
+
     /** Numbered whole files (a course's lectures) hidden as pieces are probed when the Cast list opens and come back. */
     @Test fun numberedFilesAreProbedAndComeBack() {
         val c = catcher()
