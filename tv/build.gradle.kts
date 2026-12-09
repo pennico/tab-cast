@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Tab Cast TV: the browser on the Chromecast HD (Android TV), opened and controlled from the tablet over :link.
 // Same catching code as the tablet (:shared); plays the caught video in Media3's player full screen.
 plugins {
@@ -59,6 +60,15 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-exoplayer-dash:$media3")
     implementation("androidx.media3:media3-ui:$media3")
+    constraints {
+        // Media3 asks for an older Guava with published advisories; Tab Cast TV hands Guava no outside input (no Java
+        // deserialization, no temp files through it), but scanners flag the APK, so a newer one is used.
+        // Revert this block alone if the player stops working on the TV.
+        implementation("com.google.guava:guava") {
+            version { require("33.8.0-android") }
+            because("known advisories in the version Media3 asks for")
+        }
+    }
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
