@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Tests for scripts/scan-private.sh: exit codes and output for an empty folder, a folder without the filter list
-# index, a clean folder, a hit (file:line only, never the matching text), a hit in a file name, a skipped binary file
-# and --stdin. Uses its own PRIVATE_PATTERNS, so private/patterns.txt is not read.
+# index, a clean folder, a hit (file:line only, never the matching text), a hit in a file name, a skipped binary file,
+# --stdin, an invalid pattern and an unreadable file. Uses its own PRIVATE_PATTERNS, so private/patterns.txt is not read.
 #   scripts/test-scan-private.sh      prints one line per case and "all N passed", exit 1 on the first failure
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -72,5 +72,23 @@ run --stdin $'Some Name <someone@example.org>\nTab Cast release: 1.0'
 run --stdin "Release by $marker"
 [[ $rc = 1 && $err$out != *"$marker"* ]] || fail "--stdin hit: rc=$rc"
 ok "--stdin: exit 0 clean, exit 1 on a match without printing it"
+
+# An invalid extra pattern must fail the scan, not switch off every pattern (it is joined to the built-in ones).
+d=$tmp/badpattern; mkdir -p "$d"; echo "$lan" > "$d/a.txt"
+PRIVATE_PATTERNS='tcscantest(' run "$d"
+[[ $rc = 1 && $out != *"No private patterns"* ]] || fail "invalid pattern, folder: rc=$rc out=$out"
+PRIVATE_PATTERNS='tcscantest(' run --stdin "hello"
+[[ $rc = 1 && $out != *"No private patterns"* ]] || fail "invalid pattern, --stdin: rc=$rc out=$out"
+ok "invalid pattern: exit 1 in folder and --stdin mode (the scan could not run)"
+
+d=$tmp/unreadable; mkdir -p "$d"; echo hello > "$d/a.txt"; echo hello > "$d/b.txt"; chmod 000 "$d/b.txt"
+if [ -r "$d/b.txt" ]; then
+    ok "unreadable file: skipped (running as a user who can read anything)"
+else
+    run "$d"
+    [[ $rc = 1 && $out != *"No private patterns"* ]] || fail "unreadable file: rc=$rc out=$out"
+    ok "unreadable file: exit 1 (the scan could not run)"
+fi
+chmod 600 "$d/b.txt"
 
 echo "all $n passed"

@@ -20,8 +20,14 @@ if [ -z "$EXTRA" ] && [ -f private/patterns.txt ]; then
   EXTRA=$(grep -v '^\s*\(#\|$\)' private/patterns.txt | paste -sd'|' -)
 fi
 if [ -n "$EXTRA" ]; then PATTERNS="${PATTERNS}|${EXTRA}"; fi
+# The extra patterns are joined to the built-in ones, so one bad pattern would switch them all off: grep exits 2 on an
+# invalid regex, which must never read as "no match".
+rc=0; echo | grep -qiE "$PATTERNS" 2>/dev/null || rc=$?
+[ $rc -le 1 ] || { echo "invalid pattern in PRIVATE_PATTERNS or private/patterns.txt: the scan could not run" >&2; exit 1; }
 if [ "${1:-}" = --stdin ]; then
-  if grep -qiE "$PATTERNS"; then echo "Private patterns found in the text on standard input." >&2; exit 1; fi
+  rc=0; grep -qiE "$PATTERNS" || rc=$?
+  if [ $rc = 0 ]; then echo "Private patterns found in the text on standard input." >&2; exit 1; fi
+  [ $rc = 1 ] || { echo "the scan of standard input could not run" >&2; exit 1; }
   echo "No private patterns in the text on standard input."
   exit 0
 fi
@@ -39,7 +45,15 @@ FILES=$(cd "$BASE" && echo "$FILES" | grep -vE '^shared/src/main/assets/filters/
 FILES="$FILES"$'\n'"shared/src/main/assets/filters/lists.txt"
 FILES=$(cd "$BASE" && echo "$FILES" | sort -u | while IFS= read -r f; do if [ -f "$f" ]; then echo "$f"; fi; done)
 [ -n "$FILES" ] || { echo "no files to scan"; exit 0; }
-HITS=$(cd "$BASE" && { echo "$FILES" | tr '\n' '\0' | xargs -0 grep -nIiE -o "$PATTERNS" 2>/dev/null | cut -d: -f1,2 | sort -u || true; })
+# xargs exits 123 both when a grep found nothing in one batch and when one failed, so grep's error output decides:
+# any error (an unreadable file, a bad pattern) fails the scan instead of passing it.
+errf=$(mktemp); trap 'rm -f "$errf"' EXIT
+HITS=$(cd "$BASE" && { echo "$FILES" | tr '\n' '\0' | xargs -0 grep -nIiE -o "$PATTERNS" 2>"$errf" | cut -d: -f1,2 | sort -u || true; })
+if [ -s "$errf" ]; then
+  echo "the scan could not run (grep reported an error):" >&2
+  head -n 5 "$errf" >&2
+  exit 1
+fi
 # File names count too, and so do keystores and key files.
 NAMES=$(echo "$FILES" | grep -iE "$PATTERNS|\.(jks|keystore|p12|pfx|pem|b64)$" || true)
 if [ -n "$HITS$NAMES" ]; then
