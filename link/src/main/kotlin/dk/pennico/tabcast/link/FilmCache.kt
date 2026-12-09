@@ -19,12 +19,15 @@ import kotlin.concurrent.withLock
  * The file is kept as fixed-size chunks (`dir/c000123`, each written from its start, so a chunk's length on disk is
  * how much of it is there; a restarted app picks them up again). A downloader thread fetches, with HTTP Range requests
  * and at most [rateBitsPerSec], in this order: the chunk the player reads (it waits for it); the first and last chunk
- * (container headers and index, never evicted); then forward from the play position to the end; then, if there is
- * room, what lies before it, so a film that fits ends up entirely on the TV.
+ * (container headers and index); then forward from the play position to the end; then, if there is room, what lies
+ * before it, so a film that fits ends up entirely on the TV. The first chunk and the last two (an index often starts
+ * before the last chunk) are never evicted.
  *
  * It stays within [budget] (what it holds + the TV's free space - a safety margin, computed by the caller): to fetch something
  * ahead it first evicts what is furthest behind the read position (keeping [keepBehind] bytes behind it for short
- * rewinds), then what is furthest ahead of the chunk it needs. It never evicts to fill in behind.
+ * rewinds), then what is furthest ahead of the chunk it needs, and, only for the chunk the player waits for, the bytes
+ * kept behind. It never evicts to fill in behind. When even the chunk the player waits for doesn't fit,
+ * [Stats.noRoom] says so.
  *
  * When the tablet doesn't answer (asleep, out of range) it retries with backoff (1 s … 15 s) forever; the player only
  * waits once it reaches the end of what is here ([Stats.waiting]) and goes on by itself when the bytes come.
@@ -57,9 +60,15 @@ class FilmCache(
     @Volatile private var lastError: String? = null
     @Volatile private var downloaded = 0L
     @Volatile private var budgetFull = false
+    /** The chunk at the read position doesn't fit in the budget even after evicting all that may go. */
+    @Volatile private var starved = false
     private var thread: Thread? = null
     private var readerFile: Pair<Int, RandomAccessFile>? = null
     private val readerLock = Any()
+
+    /** The clock and the pause of the download cap (tests replace them to check the cap without waiting). */
+    internal var nanoTime: () -> Long = System::nanoTime
+    internal var sleepMs: (Long) -> Unit = { Thread.sleep(it) }
 
     init {
         dir.mkdirs()
@@ -90,13 +99,15 @@ class FilmCache(
         val downloaded: Long,
         /** Nothing more can be fetched ahead until the play position moves on (the cache is full). */
         val full: Boolean,
+        /** The player waits for bytes the budget has no room for (the TV's disk is too full): see [lacksRoom]. */
+        val noRoom: Boolean = false,
     )
 
     fun stats(): Stats = lock.withLock {
         val now = System.currentTimeMillis()
         val waitingNow = waitingSince > 0 && now - waitingSince > 1500
         Stats(size, cached, isComplete(), aheadFrom(head), head, waitingNow && failures > 0, waitingNow, failures, lastError,
-            downloaded, budgetFull)
+            downloaded, budgetFull, starved && waitingNow)
     }
 
     private fun isComplete() = (0 until chunks).all { filled[it] == chunkLen(it) }
@@ -194,6 +205,7 @@ class FilmCache(
         fun need(c: Int) = chunkLen(c) - filled[c]
         fun fits(c: Int) = cached + need(c) <= b
         budgetFull = false
+        starved = false
         // The read position's chunk, then the container's head and tail, then forward from the read position.
         val ahead = sequence {
             yield(h)
@@ -204,6 +216,7 @@ class FilmCache(
         if (ahead != null) {
             if (fits(ahead) || evictFor(ahead, need(ahead), b)) return ahead
             budgetFull = true
+            starved = ahead == h
             return -1
         }
         // Everything from the read position to the end is here: fill in behind while there is room (no eviction).
@@ -211,14 +224,20 @@ class FilmCache(
         return -1
     }
 
-    /** Frees room for [need] bytes of chunk [target]: furthest behind first, then furthest ahead of [target]. */
+    /**
+     * Frees room for [need] bytes of chunk [target]: furthest behind first (beyond what is kept for rewinds), then
+     * furthest ahead of [target], and only when the player waits for [target] (a small budget) what is kept behind,
+     * furthest first. The first chunk and the last two (container headers and index) stay, as do the read position's
+     * and [target].
+     */
     private fun evictFor(target: Int, need: Long, budget: Long): Boolean {
         val h = headChunk()
         val keep = (keepBehind / chunkSize).toInt()
-        val pinned = setOf(0, chunks - 1, h, target)
+        val pinned = setOf(0, chunks - 2, chunks - 1, h, target)
         while (cached + need > budget) {
             val behind = (0 until (h - keep).coerceAtLeast(0)).firstOrNull { filled[it] > 0 && it !in pinned }
-            val victim = behind ?: (chunks - 1 downTo target + 1).firstOrNull { filled[it] > 0 && it !in pinned } ?: return false
+            val victim = behind ?: (chunks - 1 downTo target + 1).firstOrNull { filled[it] > 0 && it !in pinned }
+                ?: (0 until h).takeIf { target == h }?.firstOrNull { filled[it] > 0 && it !in pinned } ?: return false
             evict(victim)
         }
         return true
@@ -269,7 +288,7 @@ class FilmCache(
         val input = open(url, start)
         var raf = RandomAccessFile(file(cur), "rw").apply { seek(filled[cur]) }
         val buf = ByteArray(64 shl 10)
-        val t0 = System.nanoTime()
+        val t0 = nanoTime()
         var sent = 0L
         var sinceCheck = 0L
         try {
@@ -304,11 +323,8 @@ class FilmCache(
 
     /** Keeps the average since [t0] at or under [rateBitsPerSec] (a home router hung under full load). */
     private fun throttle(t0: Long, bytes: Long) {
-        val rate = rateBitsPerSec
-        if (rate <= 0) return
-        val due = bytes * 8 * 1_000_000_000L / rate
-        val ahead = due - (System.nanoTime() - t0)
-        if (ahead > 2_000_000) Thread.sleep(ahead / 1_000_000)
+        val ms = capPauseMs(bytes, rateBitsPerSec, nanoTime() - t0)
+        if (ms > 0) sleepMs(ms)
     }
 
     companion object {
@@ -325,7 +341,36 @@ class FilmCache(
             return c.inputStream
         }
 
-        /** What [FilmCache] may use on a disk with [usable] bytes free while it already holds [cached]: keep [margin] free. */
-        fun budgetFor(cached: Long, usable: Long, margin: Long = 1L shl 30): Long = (cached + usable - margin).coerceAtLeast(0)
+        /**
+         * How long the download cap pauses after [bytes] went out in one request over [elapsedNs], at [rate] bits per
+         * second (0: no cap). In floating point: whole films go through one request, and bytes * 8e9 passes Long's
+         * range after about 1.15 GB.
+         */
+        internal fun capPauseMs(bytes: Long, rate: Long, elapsedNs: Long): Long {
+            if (rate <= 0) return 0
+            val dueNs = bytes.toDouble() * 8e9 / rate
+            val aheadNs = dueNs - elapsedNs
+            return if (aheadNs > 2e6) (aheadNs / 1e6).toLong() else 0
+        }
+
+        /** What is kept free on the TV's disk: a quarter of what the film may use, at least 256 MB, at most 1 GB. */
+        fun marginFor(total: Long): Long = (total / 4).coerceIn(256L shl 20, 1L shl 30)
+
+        /**
+         * What [FilmCache] may use on a disk with [usable] bytes free while it already holds [cached]: keep [margin]
+         * free.
+         */
+        fun budgetFor(cached: Long, usable: Long, margin: Long = marginFor(cached + usable)): Long =
+            (cached + usable - margin).coerceAtLeast(0)
+
+        /** Below this a film doesn't start well: the TV says its disk is too full. */
+        const val MIN_BUDGET: Long = 64L shl 20
+
+        /**
+         * The TV's disk is too full for the film: its [budget] is under [MIN_BUDGET] (and under the whole film), or the
+         * player waits for bytes there is no room for ([Stats.noRoom]). Never once the whole film is here.
+         */
+        fun lacksRoom(stats: Stats, budget: Long): Boolean =
+            !stats.complete && (stats.noRoom || budget < minOf(MIN_BUDGET, stats.size))
     }
 }

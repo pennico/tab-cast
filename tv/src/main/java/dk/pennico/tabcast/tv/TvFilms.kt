@@ -47,7 +47,7 @@ class TvFilms(ctx: Context) {
      * other apps' caches the system may clear, and Tab Cast TV shouldn't empty those unasked.
      */
     @android.annotation.SuppressLint("UsableSpace")
-    fun free(): Long = (root.takeIf { it.exists() } ?: root.parentFile)?.usableSpace ?: 0L
+    fun free(): Long = freeForTests ?: (root.takeIf { it.exists() } ?: root.parentFile)?.usableSpace ?: 0L
 
     /** The thread the last [start] ran on (tests: never the main thread, it deletes and stats many files). */
     @androidx.annotation.VisibleForTesting @Volatile var startedOn: String? = null
@@ -183,5 +183,10 @@ class TvFilms(ctx: Context) {
     private fun safeId(s: String): String {
         val md = java.security.MessageDigest.getInstance("SHA-256").digest(s.toByteArray())
         return md.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        /** Tests: the free space [free] reports (null: the disk's). */
+        @androidx.annotation.VisibleForTesting @Volatile var freeForTests: Long? = null
     }
 }

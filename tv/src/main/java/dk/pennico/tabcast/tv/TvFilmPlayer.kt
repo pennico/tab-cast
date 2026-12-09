@@ -47,6 +47,8 @@ class TvFilmPlayer(
     @Volatile private var gen = 0
     private var lastPosSave = 0L
     private var waitingShown = false
+    /** The "disk too full" problem shown now (STATUS error and note), or null. */
+    private var noRoomShown: String? = null
 
     /** A film is on the screen or on its way there. */
     val active: Boolean get() = film != null || starting != null
@@ -233,7 +235,10 @@ class TvFilmPlayer(
 
     // ------------------------------------------------------------------------------------------- status
 
-    /** Once a second while a film plays: position saved every 10 s; "Waiting for the tablet" while it waits. */
+    /**
+     * Once a second while a film plays: position saved every 10 s; "Waiting for the tablet" while it waits; the TV's
+     * free space when its disk is too full for the film (a note here, the STATUS error on the tablet).
+     */
     fun tick() {
         val f = film ?: return
         if (!host.showing) return
@@ -247,7 +252,22 @@ class TvFilmPlayer(
             AppLog.i("film: playing again for ${ERRORS_FORGOTTEN_S.toInt()} s after ${f.errors} error(s)")
             f.errors = 0
         }
-        val waiting = f.cache.stats().waiting && player.buffering
+        val st = f.cache.stats()
+        val free = films.free()
+        val noRoom = player.buffering && FilmCache.lacksRoom(st, FilmCache.budgetFor(st.cached, free))
+        if (noRoom) {
+            val why = noRoomText(free)
+            if (noRoomShown == null) AppLog.i("film: $why (it may use ${FilmCache.budgetFor(st.cached, free) shr 20} MB)")
+            if (host.error != why) { host.error = why; host.changed() }
+            noRoomShown = why
+            host.note(why)
+            return
+        }
+        if (noRoomShown != null) {
+            if (host.error == noRoomShown) { host.error = null; host.changed() }
+            noRoomShown = null
+        }
+        val waiting = st.waiting && player.buffering
         if (waiting) {
             if (!waitingShown) AppLog.i("film: waiting for the tablet at ${fmt(player.position)} (${f.cache.stats().lastError})")
             waitingShown = true
@@ -296,6 +316,9 @@ class TvFilmPlayer(
 
         /** The pause before the [errors]-th retry: 3, 6, 12, then 24 s. */
         fun retryWait(errors: Int): Long = 3000L shl (errors - 1).coerceIn(0, 3)
+
+        /** The TV's disk is too full for the film. */
+        fun noRoomText(free: Long) = "The TV has only ${free.coerceAtLeast(0) shr 20} MB free: free some space on the TV"
 
         fun fmt(sec: Double): String {
             val s = sec.toLong()

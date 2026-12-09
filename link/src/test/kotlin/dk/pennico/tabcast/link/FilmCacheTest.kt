@@ -15,7 +15,9 @@ import java.net.URL
 import java.nio.file.Files
 import java.util.Random
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /** 0.4.0: the tablet's FileServer and the TV's FilmCache over real HTTP on localhost. */
 class FilmCacheTest {
@@ -49,9 +51,20 @@ class FilmCacheTest {
 
     private fun cache(url: String, size: Long, budget: Long = Long.MAX_VALUE / 4, chunk: Int = 256 shl 10,
                       keepBehind: Long = 512L shl 10, rate: Long = 0,
-                      open: (String, Long) -> java.io.InputStream = FilmCache::httpFrom): FilmCache {
+                      open: (String, Long) -> java.io.InputStream = FilmCache::httpFrom,
+                      dir: File? = null, setup: (FilmCache) -> Unit = {}): FilmCache {
+        val d = dir ?: Files.createTempDirectory("film").toFile().also { dirs += it }
+        return FilmCache(d, url, size, { _ -> budget }, rate, {}, chunk, keepBehind, open).also { caches += it; setup(it); it.start() }
+    }
+
+    /** A cache folder that already holds [chunks] of [data] (as after an earlier start of the film). */
+    private fun heldChunks(data: ByteArray, chunk: Int, chunks: List<Int>): File {
         val d = Files.createTempDirectory("film").toFile().also { dirs += it }
-        return FilmCache(d, url, size, { _ -> budget }, rate, {}, chunk, keepBehind, open).also { caches += it; it.start() }
+        for (i in chunks) {
+            val from = i * chunk
+            File(d, "c%06d".format(i)).writeBytes(data.copyOfRange(from, minOf(data.size, from + chunk)))
+        }
+        return d
     }
 
     /** Reads [len] bytes at [pos] through the cache (blocking, like the player). */
@@ -199,28 +212,152 @@ class FilmCacheTest {
         assertArrayEquals(data, c.readFully(0, data.size))
     }
 
+    /** The cap, on the cache's own clock (it moves only when the cap pauses): 1 MB at 4 Mbit/s takes 2 s. */
     @Test fun rateCap() {
         val data = film(1_000_000)
-        val c = cache(serve(data), data.size.toLong(), rate = 4_000_000) // 1 MB at 4 Mbit/s ≈ 2 s
-        val t0 = System.nanoTime()
+        val clock = AtomicLong()
+        val paused = AtomicLong()
+        val c = cache(serve(data), data.size.toLong(), rate = 4_000_000, setup = { fc ->
+            fc.nanoTime = { clock.get() }
+            fc.sleepMs = { ms -> paused.addAndGet(ms); clock.addAndGet(ms * 1_000_000) }
+        })
         waitFor { c.stats().complete }
-        val s = (System.nanoTime() - t0) / 1e9
-        assertTrue("took $s s", s >= 1.6)
+        assertTrue("paused ${paused.get()} ms", paused.get() in 1980..2000)
+        assertArrayEquals(data, c.readFully(0, data.size))
+    }
+
+    /** The cap keeps working however much one request has sent (a whole film goes through one). */
+    @Test fun rateCapPastOnePointOneFiveGigabytes() {
+        val rate = 20_000_000L // 400 ns a byte
+        for (bytes in listOf(1_000_000_000L, 1_150_000_000L, 1_160_000_000L, 2_000_000_000L, 40_000_000_000L)) {
+            val due = bytes * 400
+            assertEquals("$bytes bytes, 1 s early", 1000L, FilmCache.capPauseMs(bytes, rate, due - 1_000_000_000L))
+            assertEquals("$bytes bytes, on time", 0L, FilmCache.capPauseMs(bytes, rate, due))
+        }
+        assertEquals(0L, FilmCache.capPauseMs(2_000_000_000L, 0, 0))
+        // Within 2 ms of the cap: no pause.
+        assertEquals(0L, FilmCache.capPauseMs(1_000_000L, rate, 400_000_000L - 1_500_000))
     }
 
     @Test fun jumpAheadFetchesThereFirst() {
         val data = film(4_000_000)
-        val c = cache(serve(data), data.size.toLong(), chunk = 128 shl 10, rate = 8_000_000) // ≈ 4 s for all of it
+        val chunk = 128 shl 10
+        val opened = CopyOnWriteArrayList<Long>()
+        val c = cache(serve(data), data.size.toLong(), chunk = chunk, rate = 8_000_000, // about 4 s for all of it
+            open = { u, from -> opened += from; FilmCache.httpFrom(u, from) })
         assertArrayEquals(data.copyOfRange(0, 1000), c.readFully(0, 1000))
-        val t0 = System.nanoTime()
-        // A seek to 75 %: there in well under the time the whole film takes.
+        // A seek to 75 %: a request starts there, and the cache holds far less than the 3 MB before it.
         assertArrayEquals(data.copyOfRange(3_000_000, 3_010_000), c.readFully(3_000_000, 10_000))
-        assertTrue((System.nanoTime() - t0) / 1e9 < 2.0)
-        assertFalse(c.stats().complete)
+        assertTrue("requests from $opened", opened.any { it / chunk == 3_000_000L / chunk })
+        val s = c.stats()
+        assertTrue("downloaded ${s.downloaded}", s.downloaded < 2_000_000)
+        assertFalse(s.complete)
     }
 
     @Test fun budgetMath() {
+        val mb = 1L shl 20
+        // A quarter of what the film may use stays free, at least 256 MB, at most 1 GB.
         assertEquals(3L shl 30, FilmCache.budgetFor(1L shl 30, 3L shl 30))
-        assertEquals(0L, FilmCache.budgetFor(0, 512L shl 20))
+        assertEquals(3L shl 30, FilmCache.budgetFor(0, 4L shl 30))
+        assertEquals((99L shl 30), FilmCache.budgetFor(0, 100L shl 30))
+        assertEquals(1536 * mb, FilmCache.budgetFor(0, 2L shl 30))
+        assertEquals(256 * mb, FilmCache.budgetFor(0, 512 * mb))
+        assertEquals(644 * mb, FilmCache.budgetFor(0, 900 * mb))
+        assertEquals(644 * mb, FilmCache.budgetFor(300 * mb, 600 * mb))
+        assertEquals(0L, FilmCache.budgetFor(0, 100 * mb))
+        assertEquals(256 * mb, FilmCache.marginFor(0))
+        assertEquals(1L shl 30, FilmCache.marginFor(1L shl 40))
+    }
+
+    /** 900 MB free and nothing of the film here yet: it starts (the old fixed 1 GB margin left it no room at all). */
+    @Test fun aTvWithLessThanAGigabyteFreeStarts() {
+        val size = 8L shl 20
+        val free = 900L shl 20
+        val d = Files.createTempDirectory("film").toFile().also { dirs += it }
+        val c = FilmCache(d, "http://tablet/", size, { cached -> FilmCache.budgetFor(cached, free) }, 0, {},
+            open = { _, from -> java.io.ByteArrayInputStream(ByteArray((size - from).toInt())) }).also { caches += it; it.start() }
+        val got = AtomicLong(-2)
+        val reader = Thread { got.set(try { c.read(0, ByteArray(1000), 0, 1000).toLong() } catch (e: Exception) { -3 }) }
+        reader.start()
+        reader.join(5000)
+        assertFalse("the player's first read is still blocked", reader.isAlive)
+        assertEquals(1000L, got.get())
+        assertFalse(FilmCache.lacksRoom(c.stats(), FilmCache.budgetFor(c.stats().cached, free)))
+        waitFor { c.stats().complete }
+        assertFalse(FilmCache.lacksRoom(c.stats(), 0))
+    }
+
+    /** No room at all: the cache says so (the TV tells the user) instead of a silent "loading". */
+    @Test fun tooFullADiskIsReported() {
+        val size = 8L shl 20
+        val free = 100L shl 20
+        val budget = FilmCache.budgetFor(0, free)
+        assertEquals(0L, budget)
+        val d = Files.createTempDirectory("film").toFile().also { dirs += it }
+        val opened = AtomicLong()
+        val c = FilmCache(d, "http://tablet/", size, { cached -> FilmCache.budgetFor(cached, free) }, 0, {},
+            open = { _, from -> opened.incrementAndGet(); java.io.ByteArrayInputStream(ByteArray((size - from).toInt())) })
+            .also { caches += it; it.start() }
+        assertTrue(FilmCache.lacksRoom(c.stats(), budget))
+        val reader = Thread { try { c.read(0, ByteArray(1000), 0, 1000) } catch (_: Exception) {} }
+        reader.start()
+        waitFor { c.stats().noRoom }
+        val s = c.stats()
+        assertTrue(s.full); assertTrue(s.loading); assertFalse(s.waiting)
+        assertEquals(0L, opened.get())
+        c.close(); reader.join(2000)
+    }
+
+    /** The budget is full of pinned chunks and the player waits for another one: no room, said once it waits. */
+    @Test fun noRoomForTheReadPositionIsReported() {
+        val data = film(40 * 1024)
+        val chunk = 1024
+        val held = listOf(0, 38, 39)
+        val c = cache("http://tablet/", data.size.toLong(), budget = 3L * chunk, chunk = chunk, keepBehind = 0,
+            open = { _, _ -> throw IOException("not needed") }, dir = heldChunks(data, chunk, held))
+        // Reading what is here leaves room for nothing else, but isn't a problem.
+        assertArrayEquals(data.copyOfRange(0, chunk), c.readFully(0, chunk))
+        assertFalse(c.stats().noRoom)
+        val reader = Thread { try { c.readFully(20L * chunk, 10) } catch (_: Exception) {} }
+        reader.start()
+        waitFor { c.stats().noRoom }
+        assertTrue(FilmCache.lacksRoom(c.stats(), 3L * chunk))
+        c.close(); reader.join(2000)
+    }
+
+    /** A budget smaller than what is kept behind for rewinds: the rewind bytes give way, the film plays on. */
+    @Test fun aSmallBudgetGivesUpTheRewindBytes() {
+        val data = film(3 shl 20)
+        val chunk = 128 shl 10
+        val c = cache(serve(data), data.size.toLong(), budget = 6L * chunk, chunk = chunk, keepBehind = 1L shl 20)
+        val got = AtomicReference<ByteArray>()
+        val reader = Thread { got.set(c.readFully(0, data.size)) }
+        reader.start()
+        reader.join(10_000)
+        assertFalse("the player stalled at ${c.stats().head}", reader.isAlive)
+        assertArrayEquals(data, got.get())
+        c.close()
+    }
+
+    /**
+     * A container's index that starts before the last chunk (Matroska Cues near the end of the file) stays on the TV
+     * when the cache is full: preparing the film again doesn't need the tablet.
+     */
+    @Test fun theLastTwoChunksStay() {
+        val chunk = 128 shl 10
+        val chunks = 40
+        val data = film((chunks - 1) * chunk + 1000)
+        val url = serve(data)
+        val opened = CopyOnWriteArrayList<Long>()
+        // Here from before: the start, what follows it, and the index across the last two chunks. The budget is full.
+        val held = listOf(0, 1, 2, 3, 4, 5, chunks - 2, chunks - 1)
+        val c = cache(url, data.size.toLong(), budget = held.size.toLong() * chunk, chunk = chunk, keepBehind = 256L shl 10,
+            open = { u, from -> opened += from; FilmCache.httpFrom(u, from) }, dir = heldChunks(data, chunk, held))
+        // The player is at the start, the download wants chunk 6 next: nothing may go for it.
+        waitFor { c.stats().full }
+        val tail = data.size - 50_000
+        assertArrayEquals(data.copyOfRange(tail, data.size), c.readFully(tail.toLong(), 50_000))
+        assertTrue("requests from $opened", opened.none { it / chunk == (chunks - 2).toLong() })
+        assertArrayEquals(data.copyOfRange(0, 6 * chunk), c.readFully(0, 6 * chunk))
     }
 }

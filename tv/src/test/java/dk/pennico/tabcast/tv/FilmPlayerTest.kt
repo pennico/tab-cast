@@ -121,6 +121,35 @@ class FilmPlayerTest {
         done(tv, server)
     }
 
+    /**
+     * A TV whose disk is too full for the film says so on its screen and to the tablet (STATUS error) instead of
+     * loading for ever, and stops once there is room.
+     */
+    @Test fun aTooFullDiskIsShownOnTheTvAndTheTablet() {
+        TvFilms.freeForTests = 100L shl 20
+        try {
+            val tv = pairedTv()
+            val server = FileServer()
+            castFilm(tv, server, textFilm(), "Full disk.mkv", tracks = 0)
+            val why = TvFilmPlayer.noRoomText(100L shl 20)
+            assertEquals("The TV has only 100 MB free: free some space on the TV", why)
+            assertTrue("the tablet is told: ${tv.last(Wire.Status.ERROR)}", pump { tv.last(Wire.Status.ERROR) == why })
+            assertTrue("the TV shows it", why in tv.a.findViewById<android.view.View>(android.R.id.content).texts())
+            TvFilms.freeForTests = 10L shl 30
+            assertTrue("gone once there is room: ${tv.last(Wire.Status.ERROR)}", pump(15_000) { tv.last(Wire.Status.ERROR) == null })
+            done(tv, server)
+        } finally {
+            TvFilms.freeForTests = null
+        }
+    }
+
+    private fun android.view.View.texts(): List<String> = when {
+        visibility != android.view.View.VISIBLE -> emptyList()
+        this is android.widget.TextView -> listOf(text.toString())
+        this is android.view.ViewGroup -> (0 until childCount).flatMap { getChildAt(it).texts() }
+        else -> emptyList()
+    }
+
     /** The page renderer dies while a film plays: a new WebView, and the film goes on. */
     @Test fun aRendererLossDuringAFilmKeepsTheFilm() {
         val tv = pairedTv()
