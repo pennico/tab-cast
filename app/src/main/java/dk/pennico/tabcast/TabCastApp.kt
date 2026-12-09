@@ -30,6 +30,7 @@ class TabCastApp : Application() {
         super.onCreate()
         AppLog.init(this)
         prefs = Prefs(this)
+        AppLog.detailed = prefs.detailedLog
         devices = DeviceStore(this)
         CastManager.init(this)
         ads = AdSettings(this)

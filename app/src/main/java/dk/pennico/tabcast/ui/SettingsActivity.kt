@@ -164,6 +164,11 @@ class SettingsActivity : AppCompatActivity() {
                 p.mirrorNoSettingChanges) { p.mirrorNoSettingChanges = it })
             addView(switch("On a still screen, send the last picture again 5 times a second", p.mirrorRefeed) { p.mirrorRefeed = it })
 
+            addView(header("Log"))
+            addView(switch("Detailed log: keep full web addresses (they can contain sign-in tokens)", p.detailedLog) {
+                p.detailedLog = it; AppLog.detailed = it
+            })
+
             addView(header("Site rules"))
             addView(text("Your own recipes for sites where catching or yt-dlp isn't enough.", 14f))
             addView(button("Edit my site rules", outlined = true) { startActivity(Intent(this@SettingsActivity, RulesActivity::class.java)) })

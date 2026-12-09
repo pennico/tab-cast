@@ -362,11 +362,11 @@ class TvRemoteActivity : AppCompatActivity() {
             .setView(column(20) { addView(input, matchWrap()) })
             .setPositiveButton("Save") { _, _ ->
                 val what = input.text.toString()
-                val dir = java.io.File(getExternalFilesDir(null), "reports/" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date()))
-                dir.mkdirs()
-                java.io.File(dir, "tablet.txt").writeText("what failed: $what\nTV state: ${TvLink.state.value}\n\n--- log ---\n${dk.pennico.tabcast.AppLog.text()}")
+                // The newest 10 reports are kept; web addresses lose their query strings unless the log is detailed.
+                val dir = dk.pennico.tabcast.AppLog.newReportDir(this)
+                java.io.File(dir, "tablet.txt").writeText(dk.pennico.tabcast.AppLog.scrub("what failed: $what\nTV state: ${TvLink.state.value}\n\n--- log ---\n${dk.pennico.tabcast.AppLog.text()}"))
                 TvLink.onReport = { text ->
-                    runCatching { java.io.File(dir, "tv.txt").writeText(text) }
+                    runCatching { java.io.File(dir, "tv.txt").writeText(dk.pennico.tabcast.AppLog.scrub(text)) }
                     runOnUiThread { android.widget.Toast.makeText(this, "Saved in ${dir.path.substringAfter("/Android/")}", android.widget.Toast.LENGTH_LONG).show() }
                     TvLink.onReport = null
                 }

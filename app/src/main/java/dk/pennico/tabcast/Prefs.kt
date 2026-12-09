@@ -90,6 +90,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("mirror_refeed", false)
         set(v) = sp.edit().putBoolean("mirror_refeed", v).apply()
 
+    /** Keep full web addresses in the log (query strings can hold sign-in tokens); off: host and path only. */
+    var detailedLog: Boolean
+        get() = sp.getBoolean("detailed_log", false)
+        set(v) = sp.edit().putBoolean("detailed_log", v).apply()
+
     var defaultDevice: String?
         get() = sp.getString("default_device", null)
         set(v) = sp.edit().putString("default_device", v).apply()
