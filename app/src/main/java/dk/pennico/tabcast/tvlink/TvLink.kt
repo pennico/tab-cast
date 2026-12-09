@@ -7,6 +7,7 @@ import android.os.Build
 import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.BuildConfig
 import dk.pennico.tabcast.link.LinkClient
+import dk.pennico.tabcast.link.Pairing
 import dk.pennico.tabcast.link.Peer
 import dk.pennico.tabcast.link.Wire
 import kotlinx.coroutines.CompletableDeferred
@@ -90,6 +91,11 @@ object TvLink {
     const val NEEDS_PAIRING = "needs pairing"
     @Volatile private var pairResult: CompletableDeferred<Map<String, String>>? = null
     @Volatile private var paired = false
+    /**
+     * When the TV last showed a code for this tablet ([clock]): at a connect that wanted pairing, or after a "no code"
+     * answer. Null when there is none (paired, or the code went with a lockout). A code lasts [Pairing.PIN_MS].
+     */
+    @Volatile private var codeShownAt: Long? = null
 
     /**
      * Connects to Tab Cast TV at [host] unless already connected there. Null when connected and paired,
@@ -138,7 +144,11 @@ object TvLink {
             pinger = io.launch { while (isActive) { delay(2000); if (peer !== p || !p.ping()) break } }
             // Closed again if nothing uses it (a PIN or capture question cancelled, a TV too old for what was asked).
             closeWhenIdle(connectGraceMs)
-            if (paired) { sendSites(); flushPending(); null } else { AppLog.i("TV link: Tab Cast TV wants this tablet paired (PIN on the TV)"); NEEDS_PAIRING }
+            if (paired) { codeShownAt = null; sendSites(); flushPending(); null } else {
+                codeShownAt = clock()
+                AppLog.i("TV link: Tab Cast TV wants this tablet paired (PIN on the TV)")
+                NEEDS_PAIRING
+            }
         } catch (e: Exception) {
             AppLog.i("TV link: no Tab Cast TV at $host:$port (${e.message})")
             if (gen != connectGen.get()) return@withContext newestResult(host, e.message ?: e.javaClass.simpleName)
@@ -180,17 +190,23 @@ object TvLink {
     /**
      * Sends the PIN shown on the TV; on success keeps the token and the link carries on paired. When the TV has closed
      * the link meanwhile (the PIN question stayed open a long time) it connects again first: a code the TV still
-     * shows stays valid.
+     * shows stays valid. A code older than [Pairing.PIN_MS] is not sent then: the TV has a new one by now (connecting
+     * again makes it show one), and checking the old one against it would use up one of the tries.
      */
     suspend fun pair(pin: String): PairOutcome {
         var p = peer
         if (p == null || p.closed) {
             val st = _state.value
             val host = st.host ?: return PairOutcome.Failed("not connected to the TV")
+            val shownAt = codeShownAt
             when (val err = connect(host, st.tvName ?: host)) {
                 null -> return PairOutcome.Ok          // paired meanwhile
                 NEEDS_PAIRING -> {}
                 else -> return PairOutcome.Failed(err)
+            }
+            if (shownAt == null || clock() - shownAt >= Pairing.PIN_MS) {
+                AppLog.i("TV link: the code typed had expired; the TV shows a new one")
+                return PairOutcome.Failed(CODE_EXPIRED)
             }
             p = peer ?: return PairOutcome.Failed("not connected to the TV")
         }
@@ -202,16 +218,20 @@ object TvLink {
             r["ok"] == "true" -> {
                 r["token"]?.let { t -> tokenSave?.invoke(t) }
                 paired = true
+                codeShownAt = null
                 AppLog.i("TV link: paired with ${_state.value.tvName}")
                 sendSites()
                 flushPending()
                 PairOutcome.Ok
             }
-            r["wait"] != null -> PairOutcome.Locked(r["wait"]!!.toIntOrNull() ?: 60)
+            r["wait"] != null -> { codeShownAt = null; PairOutcome.Locked(r["wait"]!!.toIntOrNull() ?: 60) }
             r["tries"] != null -> PairOutcome.Wrong(r["tries"]!!.toIntOrNull())
-            else -> PairOutcome.Failed(r["error"] ?: "not paired")
+            else -> { codeShownAt = clock(); PairOutcome.Failed(r["error"] ?: "not paired") }   // the TV shows a new code if it can
         }
     }
+
+    /** [pair]'s answer when the code typed has expired. */
+    const val CODE_EXPIRED = "the code has expired; type the new code the TV shows now"
 
     private fun onMessage(m: Wire.Msg) {
         when (m.type) {
