@@ -8,8 +8,9 @@
 #      private temp folder that is removed on exit, as tools/publish-fdroid.sh does)
 #   4. tools/check-release-apk.sh on both (versions, release certificate, filter lists, native library, bundled
 #      archives the same as in the debug build)
-#   5. copies them to dist/release/tab-cast-<v>.apk and dist/release/tab-cast-tv-<v>.apk, writes
-#      dist/release/SHA256SUMS, and runs scripts/scan-apk.sh on both
+#   5. scripts/scan-apk.sh on both (the private patterns of PRIVATE_PATTERNS or private/patterns.txt are required for
+#      a release), then SHA256SUMS; all of it in a staging folder that becomes dist/release/ (tab-cast-<v>.apk,
+#      tab-cast-tv-<v>.apk, SHA256SUMS) only when every check passed. A failed run leaves no dist/release/.
 # These are the files for a GitHub release and for the tablet (adb install -r dist/release/tab-cast-<v>.apk). The
 # tablet never gets a debug build: it is release-signed, and a debug APK (dist/*-debug.apk) doesn't install over it.
 #
@@ -40,12 +41,18 @@ else
     OUT=dist/release
     [ $clean = 1 ] || { echo "the tree has changes or untracked files: commit or stash them first (git status)" >&2; exit 1; }
     [ $tagged = 1 ] || { echo "HEAD is not the tag v$ver: tag the release commit first (git tag -a v$ver)" >&2; exit 1; }
+    # Without them the APK scan checks only the built-in patterns (addresses, keys) and would still look clean.
+    [ -n "${PRIVATE_PATTERNS:-}" ] || [ -s private/patterns.txt ] || {
+        echo "no private patterns (PRIVATE_PATTERNS or private/patterns.txt): the release scan would miss them" >&2; exit 1; }
 fi
+# A previous run's files must not survive a failed one.
+rm -rf "$OUT"
 
 KEYDIR=${TABCAST_KEYDIR:?set TABCAST_KEYDIR to the folder with the release key files (see the top of this script)}
 for f in tab-cast-release.p12.b64 release.env; do
     [ -s "$KEYDIR/$f" ] || { echo "missing $KEYDIR/$f (release keys not rendered yet?)" >&2; exit 1; }
 done
+scripts/test-scan-private.sh >/dev/null || { echo "scripts/test-scan-private.sh failed: the private-pattern scan is broken" >&2; exit 1; }
 tmp=$(mktemp -d); chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 base64 -d "$KEYDIR/tab-cast-release.p12.b64" > "$tmp/app.p12"
@@ -59,17 +66,20 @@ echo "== tests + debug pair (tools/build.sh --pair) =="
 tools/build.sh --pair
 echo "== release build of both apps ($ver) =="
 ./gradlew --no-daemon -q :app:assembleRelease :tv:assembleRelease
-rm -rf "$OUT"; mkdir -p "$OUT"
+stage="$tmp/stage"; mkdir -p "$stage"
 for m in app tv; do
     case $m in app) f=tab-cast-$ver.apk ;; tv) f=tab-cast-tv-$ver.apk ;; esac
     src="$m/build/outputs/apk/release/$m-release.apk"
     [ -f "$src" ] || { echo "no signed $src (unsigned build?)" >&2; exit 1; }
     tools/check-release-apk.sh "$m" "$src" "$m/build/outputs/apk/debug/$m-debug.apk"
-    cp "$src" "$OUT/$f"
+    cp "$src" "$stage/$f"
 done
-(cd "$OUT" && sha256sum tab-cast-*.apk > SHA256SUMS)
 echo "== private patterns in the APKs =="
-scripts/scan-apk.sh "$OUT"/tab-cast-*.apk
+scripts/scan-apk.sh "$stage"/tab-cast-*.apk
+(cd "$stage" && sha256sum tab-cast-*.apk > SHA256SUMS)
+mkdir -p "$(dirname "$OUT")"
+mv "$stage" "$OUT"
+chmod 755 "$OUT"
 echo
 cat "$OUT/SHA256SUMS"
 if [ $UNTAGGED = 1 ]; then echo "trial run done: $OUT/ (not a release)"; else echo "release $ver ready in $OUT/"; fi

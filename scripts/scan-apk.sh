@@ -82,7 +82,8 @@ for apk in "$@"; do
     fi
     if [ -n "$KEEP" ]; then mkdir -p "$KEEP"; rm -rf "${KEEP:?}/$name"; cp -a "$t" "$KEEP/$name"; fi
     if out=$("$ROOT/scripts/scan-private.sh" "$t" 2>&1); then
-        echo "$name: ${out%%$'\n'*}"
+        # every line: the second one says when only the built-in patterns were checked
+        printf '%s\n' "$out" | sed "s|^|$name: |"
         continue
     fi
     new=(); known=0
@@ -98,6 +99,9 @@ for apk in "$@"; do
         fi
         new+=("$hit")
     done < <(echo "$out" | grep -v -e '^Private patterns found' -e '^(only the built-in')
+    if [[ $out == *'(only the built-in patterns'* ]]; then
+        echo "$name: only the built-in patterns were checked: set PRIVATE_PATTERNS or private/patterns.txt for the rest" >&2
+    fi
     if [ ${#new[@]} -gt 0 ]; then
         rc=1
         echo "$name: private patterns found in the APK's text (file:line; $known more known in the allow list):" >&2
