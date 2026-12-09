@@ -6,10 +6,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -19,9 +21,10 @@ import java.util.concurrent.TimeUnit
  * A small HTTP/1.1 server for Tab Cast TV's web remote (0.3.0): GET/POST, keep-alive (the page polls), bounded header
  * and body sizes, a bounded thread pool. Enough for a few phones and Macs on a home Wi-Fi, nothing more.
  *
- * Limits: at most [MAX_CONNECTIONS] connections at a time (more get 503 at once), [IDLE_MS] between requests on a
- * kept-alive connection, and [HEAD_MS] for a request (head and body) once its first byte came. Nothing that goes wrong
- * on a connection leaves its thread (on Android that would end the app).
+ * Limits: at most [MAX_CONNECTIONS] connections at a time and [MAX_PER_ADDRESS] from one device (more get 503 at
+ * once), [IDLE_MS] between requests on a kept-alive connection, [HEAD_MS] for a request (head and body) once its first
+ * byte came, and [WRITE_MS] to write an answer (a client that stops reading is cut off). Nothing that goes wrong on a
+ * connection leaves its thread (on Android that would end the app).
  *
  * Checks before [handler] sees a request (all on by default):
  * - [hostAllowed]: the Host header must name this device the way a local network does (an IP address, localhost, a
@@ -55,6 +58,11 @@ class MiniHttp(private val port: Int, private val handler: (Req) -> Resp, privat
     @Volatile var jsonPosts = true
     internal var idleMs = IDLE_MS
     internal var headMs = HEAD_MS
+    internal var writeMs = WRITE_MS
+    /** Open connections per device. */
+    private val perAddress = ConcurrentHashMap<InetAddress, Int>()
+    /** Connections open now. */
+    internal val openConnections: Int get() = perAddress.values.sum()
 
     @Volatile private var server: ServerSocket? = null
     private val pool = ThreadPoolExecutor(0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, SynchronousQueue()) { r ->
@@ -73,10 +81,13 @@ class MiniHttp(private val port: Int, private val handler: (Req) -> Resp, privat
         Thread({
             while (!s.isClosed) {
                 val c = try { s.accept() } catch (e: Throwable) { break }
+                val from = c.inetAddress
                 try {
-                    pool.execute { serveSafely(c) }
+                    if (perAddress.merge(from, 1, Int::plus)!! > MAX_PER_ADDRESS) throw IllegalStateException("this device has its share")
+                    pool.execute { try { serveSafely(c) } finally { release(from) } }
                 } catch (e: Throwable) {
-                    // All threads busy (or none to be had): say so at once instead of queueing it.
+                    // This device has its share, all threads are busy (or none to be had): say so at once instead of queueing it.
+                    release(from)
                     try { c.soTimeout = 1000; c.getOutputStream().write(BUSY) } catch (_: Throwable) {}
                     try { c.close() } catch (_: Throwable) {}
                 }
@@ -89,6 +100,10 @@ class MiniHttp(private val port: Int, private val handler: (Req) -> Resp, privat
         server = null
         pool.shutdownNow()
         watchdog.shutdownNow()
+    }
+
+    private fun release(from: InetAddress) {
+        perAddress.compute(from) { _, n -> if (n == null || n <= 1) null else n - 1 }
     }
 
     private fun serveSafely(c: Socket) {
@@ -118,7 +133,9 @@ class MiniHttp(private val port: Int, private val handler: (Req) -> Resp, privat
             val req = try { read(inp, remote) } catch (e: Exception) { return } finally { timer.cancel(false) } ?: return
             val resp = refusal(req) ?: try { handler(req) } catch (e: Exception) { log("web remote ${req.path}: $e"); Resp.text(500, "error") }
             val close = req.header("connection")?.equals("close", true) == true
-            write(out, resp, close, req.method == "HEAD")
+            // A blocking write never times out by itself: a client that doesn't read would hold this thread for good.
+            val writing = watchdog.schedule({ try { sock.close() } catch (_: IOException) {} }, writeMs.toLong(), TimeUnit.MILLISECONDS)
+            try { write(out, resp, close, req.method == "HEAD") } finally { writing.cancel(false) }
             served++
             if (close) return
         }
@@ -202,10 +219,14 @@ class MiniHttp(private val port: Int, private val handler: (Req) -> Resp, privat
     companion object {
         const val MAX_BODY = 64 shl 10
         const val MAX_CONNECTIONS = 16
+        /** Connections one device may hold (a browser opens up to 6 to one server). */
+        const val MAX_PER_ADDRESS = 6
         /** A kept-alive connection with no new request for this long is closed (the page polls several times a second). */
         const val IDLE_MS = 5_000
         /** A request must arrive whole within this time once its first byte came. */
         const val HEAD_MS = 10_000
+        /** An answer must be written within this time (the largest, the page itself, takes milliseconds on a Wi-Fi). */
+        const val WRITE_MS = 30_000
         private val BUSY = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .toByteArray(Charsets.ISO_8859_1)
 

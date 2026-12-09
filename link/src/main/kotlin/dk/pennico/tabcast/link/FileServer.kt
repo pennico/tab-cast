@@ -6,13 +6,13 @@ import java.io.BufferedOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -27,8 +27,11 @@ import java.util.concurrent.atomic.AtomicLong
  * is not an open file server on the Wi-Fi. GET and HEAD; `Range: bytes=a-b`, `a-`, `-n`. Pure JVM (tested on the
  * server together with [FilmCache]).
  *
- * Limits: at most [MAX_CONNECTIONS] connections at a time (more get 503 at once); a request head of at most
- * [Http.MAX_HEADERS] headers and [Http.MAX_HEAD] bytes that must arrive within [headDeadlineMs] once it started.
+ * Limits: a request head of at most [Http.MAX_HEADERS] headers and [Http.MAX_HEAD] bytes that must arrive within
+ * [headDeadlineMs] once it started; a connection without a (next) request ends after [idleWaitMs]; a connection whose
+ * answer doesn't move for [writeStallMs] (the other side stopped reading) is closed. Devices that never asked for a
+ * served file share [MAX_CONNECTIONS] connections, at most [MAX_PER_ADDRESS] each (more get 503 at once). A device that
+ * asked for a file being served (it knew its random path: the TV it was cast to) is not held back by them.
  */
 class FileServer(private val log: (String) -> Unit = {}) {
     /** What one cast serves: positional reads, safe from several threads at once (FileChannel.read(buf, pos)). */
@@ -46,13 +49,24 @@ class FileServer(private val log: (String) -> Unit = {}) {
     }
 
     private val entries = ConcurrentHashMap<String, Entry>()
-    private val pool = ThreadPoolExecutor(0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, SynchronousQueue()) { r ->
+    private val pool = ThreadPoolExecutor(0, MAX_THREADS, 30, TimeUnit.SECONDS, SynchronousQueue()) { r ->
         Thread(r, "file-server").apply { isDaemon = true }
     }
     private val watchdog = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "file-server-deadline").apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
     /** The whole request head must arrive within this time once its first byte came. */
     internal var headDeadlineMs: Long = 10_000
+    /** How long a connection may wait for its (next) request. */
+    internal var idleWaitMs: Int = IDLE_WAIT_MS
+    /** How long one write of an answer may stay stuck before the connection is closed. */
+    internal var writeStallMs: Long = WRITE_STALL_MS
+    /** Open connections per device, and how many of all come from devices not in [known]. */
+    private val perAddress = ConcurrentHashMap<InetAddress, Int>()
+    private val strangers = java.util.concurrent.atomic.AtomicInteger()
+    /** Devices that asked for a file being served. */
+    private val known: MutableSet<InetAddress> = ConcurrentHashMap.newKeySet()
+    /** Connections open now. */
+    internal val openConnections: Int get() = perAddress.values.sum()
     @Volatile private var server: ServerSocket? = null
     val bytesServed = AtomicLong()
     val port: Int get() = server?.localPort ?: -1
@@ -74,6 +88,7 @@ class FileServer(private val log: (String) -> Unit = {}) {
         server = null
         entries.values.forEach { runCatching { it.source.close() } }
         entries.clear()
+        known.clear()
     }
 
     fun add(name: String, mime: String, source: Source): Entry {
@@ -94,28 +109,59 @@ class FileServer(private val log: (String) -> Unit = {}) {
     private fun acceptLoop(ss: ServerSocket) {
         while (!ss.isClosed) {
             val s = try { ss.accept() } catch (e: IOException) { break }
-            try { pool.execute { handle(s) } } catch (e: RejectedExecutionException) {
-                // All connection threads are busy: refuse this one instead of starting more.
-                try { s.soTimeout = 1000; s.getOutputStream().write(BUSY) } catch (_: IOException) {}
-                try { s.close() } catch (_: IOException) {}
+            val from = s.inetAddress
+            var stranger = false
+            try {
+                val mine = perAddress.merge(from, 1, Int::plus)!!
+                stranger = from !in known
+                val all = if (stranger) strangers.incrementAndGet() else 0
+                if (stranger && (mine > MAX_PER_ADDRESS || all > MAX_CONNECTIONS)) throw Busy()
+                val counted = stranger
+                pool.execute { try { handle(s) } finally { release(from, counted) } }
+            } catch (e: Throwable) {
+                // This device has its share, all threads are busy, or none can be started: refuse this one, keep listening.
+                release(from, stranger)
+                try { s.soTimeout = 1000; s.getOutputStream().write(BUSY) } catch (_: Exception) {}
+                try { s.close() } catch (_: Exception) {}
             }
         }
     }
 
+    private class Busy : Exception()
+
+    private fun release(from: InetAddress, stranger: Boolean) {
+        perAddress.compute(from) { _, n -> if (n == null || n <= 1) null else n - 1 }
+        if (stranger) strangers.decrementAndGet()
+    }
+
+    /** Runs [block] (a write) with the connection closed if it doesn't finish within [writeStallMs]. */
+    private fun <T> guarded(sock: Socket, block: () -> T): T {
+        val timer = watchdog.schedule({ try { sock.close() } catch (_: IOException) {} }, writeStallMs, TimeUnit.MILLISECONDS)
+        try { return block() } finally { timer.cancel(false) }
+    }
+
+    /** What [serve] writes to: each write of the socket's stream has its own [writeStallMs]. */
+    private inner class GuardedOutput(private val sock: Socket, private val out: OutputStream) : OutputStream() {
+        override fun write(b: Int) { guarded(sock) { out.write(b) } }
+        override fun write(b: ByteArray, off: Int, len: Int) { guarded(sock) { out.write(b, off, len) } }
+        override fun flush() { guarded(sock) { out.flush() } }
+    }
+
     private fun handle(sock: Socket) {
         try {
-            sock.soTimeout = 60_000
             sock.tcpNoDelay = true
             val input = BufferedInputStream(sock.getInputStream(), 8192)
-            val out = BufferedOutputStream(sock.getOutputStream(), 64 shl 10)
+            val out = BufferedOutputStream(GuardedOutput(sock, sock.getOutputStream()), 64 shl 10)
             while (true) {
-                // Wait (up to the socket timeout) for the next request, then give its head a deadline of its own.
+                // Wait a short time for the next request, then give its head a deadline of its own.
+                sock.soTimeout = idleWaitMs
                 input.mark(1)
                 if (input.read() < 0) break
                 input.reset()
+                sock.soTimeout = 30_000
                 val timer = watchdog.schedule({ try { sock.close() } catch (_: IOException) {} }, headDeadlineMs, TimeUnit.MILLISECONDS)
                 val req = try { Http.readRequest(input) } finally { timer.cancel(false) } ?: break
-                val keep = serve(req, out)
+                val keep = serve(req, out, sock.inetAddress)
                 out.flush()
                 if (!keep || req.headers["connection"].equals("close", true)) break
             }
@@ -129,11 +175,12 @@ class FileServer(private val log: (String) -> Unit = {}) {
         }
     }
 
-    private fun serve(req: Http.Request, out: OutputStream): Boolean {
+    private fun serve(req: Http.Request, out: OutputStream, from: InetAddress): Boolean {
         val path = req.target.substringBefore('?')
         val parts = path.split('/')
         val e = if (parts.size >= 3 && parts[1] == "f") entries[parts[2]] else null
         if (e == null) return Http.simple(out, 404, "not found")
+        known += from   // it knew the random path: the device the file was cast to
         if (req.method != "GET" && req.method != "HEAD") return Http.simple(out, 405, "method not allowed")
         e.lastRequestAt = System.currentTimeMillis()
         val size = e.source.size
@@ -164,7 +211,15 @@ class FileServer(private val log: (String) -> Unit = {}) {
     }
 
     companion object {
+        /** Connections from devices that never asked for a served file, all together and each. */
         const val MAX_CONNECTIONS = 16
+        const val MAX_PER_ADDRESS = 4
+        /** Threads in all: the shared connections and room for the devices films are cast to. */
+        private const val MAX_THREADS = 2 * MAX_CONNECTIONS
+        /** A connection without a (next) request is closed after this. */
+        const val IDLE_WAIT_MS = 5_000
+        /** An answer that doesn't move for this long (the other side stopped reading) ends its connection. */
+        const val WRITE_STALL_MS = 30_000L
         private val BUSY = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .toByteArray(Charsets.ISO_8859_1)
         private val rnd = SecureRandom()

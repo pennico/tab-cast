@@ -2,11 +2,13 @@
 package dk.pennico.tabcast.link
 
 import org.junit.After
+import org.junit.Assume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -27,6 +29,27 @@ private fun closedWithin(s: Socket, ms: Int): Boolean {
         while (true) { if (s.getInputStream().read() < 0) return true }
         @Suppress("UNREACHABLE_CODE") false
     } catch (e: java.net.SocketTimeoutException) { false } catch (e: IOException) { true }
+}
+
+/** A connection from the local address [from] (127.0.0.x); the test is skipped where only 127.0.0.1 works. */
+private fun connectFrom(from: String, port: Int): Socket = try {
+    Socket(InetAddress.getByName("127.0.0.1"), port, InetAddress.getByName(from), 0)
+} catch (e: IOException) {
+    Assume.assumeNoException("this system has no loopback address $from", e)
+    throw e
+}
+
+private fun statusOf(s: Socket, request: String): Int {
+    s.soTimeout = 3000
+    s.getOutputStream().write(request.toByteArray(Charsets.ISO_8859_1))
+    val line = try { s.getInputStream().bufferedReader(Charsets.ISO_8859_1).readLine() } catch (e: IOException) { null }
+    return line?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: -1
+}
+
+private fun waitFor(ms: Long = 5000, cond: () -> Boolean): Boolean {
+    val end = System.currentTimeMillis() + ms
+    while (System.currentTimeMillis() < end) { if (cond()) return true; Thread.sleep(10) }
+    return cond()
 }
 
 class MiniHttpLimitsTest {
@@ -111,14 +134,17 @@ class MiniHttpLimitsTest {
     /** Idle kept-alive connections end after a short time, and more connections than threads get 503 at once. */
     @Test fun connectionsAreBounded() {
         val h = server()
-        val held = (1..MiniHttp.MAX_CONNECTIONS).map {
-            Socket("127.0.0.1", h.localPort).also { s -> s.getOutputStream().write("G".toByteArray()); s.getOutputStream().flush() }
+        val per = MiniHttp.MAX_PER_ADDRESS
+        val held = (0 until MiniHttp.MAX_CONNECTIONS).map {
+            connectFrom("127.0.0.${2 + it / per}", h.localPort).also { s -> s.getOutputStream().write("G".toByteArray()); s.getOutputStream().flush() }
         }
         try {
-            Thread.sleep(200)
-            assertEquals(503, rawStatus(h.localPort, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", timeoutMs = 2000))
+            assertTrue(waitFor { h.openConnections == MiniHttp.MAX_CONNECTIONS })
+            connectFrom("127.0.0.${3 + MiniHttp.MAX_CONNECTIONS / per}", h.localPort).use { s ->
+                assertEquals(503, statusOf(s, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+            }
         } finally { held.forEach { it.close() } }
-        Thread.sleep(200)
+        assertTrue(waitFor { h.openConnections == 0 })
         assertEquals(200, rawStatus(h.localPort, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
         // a kept-alive connection with nothing more to ask is closed after the idle time
         val idle = MiniHttp(0, { MiniHttp.Resp.text(200, "ok") }).also { it.idleMs = 200; it.start(); servers += it }
@@ -128,6 +154,31 @@ class MiniHttpLimitsTest {
             val head = StringBuilder()
             while (!head.endsWith("\r\n\r\nok")) head.append(inp.read().toChar())
             assertTrue(closedWithin(s, 3000))
+        }
+    }
+
+    /** One device can't take every connection: past its share it gets 503, another phone is still served. */
+    @Test fun oneDeviceGetsItsShare() {
+        val h = server()
+        val held = (1..MiniHttp.MAX_PER_ADDRESS).map { connectFrom("127.0.0.2", h.localPort) }
+        try {
+            assertTrue(waitFor { h.openConnections == MiniHttp.MAX_PER_ADDRESS })
+            connectFrom("127.0.0.2", h.localPort).use { s -> assertEquals(503, statusOf(s, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")) }
+            connectFrom("127.0.0.3", h.localPort).use { s ->
+                assertEquals(200, statusOf(s, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+            }
+        } finally { held.forEach { it.close() } }
+    }
+
+    /** A client that sends requests and never reads the answers is cut off once an answer can't be written in time. */
+    @Test fun aClientThatDoesntReadIsCutOff() {
+        val body = ByteArray(16 shl 20)
+        val h = MiniHttp(0, { MiniHttp.Resp(200, "text/html", body) }).also { it.writeMs = 200; it.start(); servers += it }
+        val s = Socket().apply { receiveBufferSize = 4096; connect(java.net.InetSocketAddress("127.0.0.1", h.localPort)) }
+        s.use {
+            it.getOutputStream().write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".repeat(3).toByteArray())
+            assertTrue(waitFor { h.openConnections == 1 })
+            assertTrue("the connection stayed while nothing was read", waitFor { h.openConnections == 0 })
         }
     }
 
@@ -175,14 +226,73 @@ class FileServerLimitsTest {
         }
     }
 
+    /** A file of [size] zero bytes. */
+    private class Zeros(override val size: Long) : FileServer.Source {
+        override fun read(pos: Long, buf: ByteArray, off: Int, len: Int): Int =
+            if (pos >= size) -1 else minOf(len.toLong(), size - pos).toInt().also { buf.fill(0, off, off + it) }
+    }
+
     @Test fun connectionsAreBounded() {
-        val f = server()
-        val held = (1..FileServer.MAX_CONNECTIONS).map { Socket("127.0.0.1", f.port) }
+        val f = server().also { it.idleWaitMs = 60_000 }
+        val per = FileServer.MAX_PER_ADDRESS
+        val held = (0 until FileServer.MAX_CONNECTIONS).map { connectFrom("127.0.0.${2 + it / per}", f.port) }
         try {
-            Thread.sleep(200)
-            assertEquals(503, rawStatus(f.port, "GET /f/none/x HTTP/1.1\r\n\r\n", timeoutMs = 2000))
+            assertTrue(waitFor { f.openConnections == FileServer.MAX_CONNECTIONS })
+            connectFrom("127.0.0.${3 + FileServer.MAX_CONNECTIONS / per}", f.port).use { s ->
+                assertEquals(503, statusOf(s, "GET /f/none/x HTTP/1.1\r\n\r\n"))
+            }
         } finally { held.forEach { it.close() } }
-        Thread.sleep(200)
+        assertTrue(waitFor { f.openConnections == 0 })
         assertEquals(404, rawStatus(f.port, "GET /f/none/x HTTP/1.1\r\nConnection: close\r\n\r\n"))
+    }
+
+    /** One device can't take every connection: past its share it gets 503, others are still served. */
+    @Test fun oneDeviceGetsItsShare() {
+        val f = server().also { it.idleWaitMs = 60_000 }
+        val held = (1..FileServer.MAX_PER_ADDRESS).map { connectFrom("127.0.0.2", f.port) }
+        try {
+            assertTrue(waitFor { f.openConnections == FileServer.MAX_PER_ADDRESS })
+            connectFrom("127.0.0.2", f.port).use { s -> assertEquals(503, statusOf(s, "GET /f/none/x HTTP/1.1\r\n\r\n")) }
+            connectFrom("127.0.0.3", f.port).use { s ->
+                assertEquals(404, statusOf(s, "GET /f/none/x HTTP/1.1\r\nConnection: close\r\n\r\n"))
+            }
+        } finally { held.forEach { it.close() } }
+    }
+
+    /** The device a film was cast to (it asked for its path) is served while others hold every connection. */
+    @Test fun theDeviceAFilmWasCastToIsAlwaysServed() {
+        val f = server().also { it.idleWaitMs = 60_000 }
+        val e = f.add("film.mp4", "video/mp4", Zeros(1000))
+        val get = "GET ${e.path} HTTP/1.1\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n"
+        connectFrom("127.0.0.9", f.port).use { s -> assertEquals(206, statusOf(s, get)) }
+        val per = FileServer.MAX_PER_ADDRESS
+        val held = (0 until FileServer.MAX_CONNECTIONS).map { connectFrom("127.0.0.${2 + it / per}", f.port) }
+        try {
+            assertTrue(waitFor { f.openConnections == FileServer.MAX_CONNECTIONS })
+            connectFrom("127.0.0.${3 + FileServer.MAX_CONNECTIONS / per}", f.port).use { s ->
+                assertEquals(503, statusOf(s, "GET /f/none/x HTTP/1.1\r\n\r\n"))
+            }
+            for (i in 1..FileServer.MAX_PER_ADDRESS + 1) connectFrom("127.0.0.9", f.port).use { s -> assertEquals("try $i", 206, statusOf(s, get)) }
+        } finally { held.forEach { it.close() } }
+    }
+
+    /** A connection that sends nothing holds its place for seconds, not a minute. */
+    @Test fun aSilentConnectionEndsSoon() {
+        val f = server().also { it.idleWaitMs = 200 }
+        Socket("127.0.0.1", f.port).use { s -> assertTrue("still open", closedWithin(s, 3000)) }
+        assertTrue(waitFor { f.openConnections == 0 })
+    }
+
+    /** A client that asks for a film and never reads is cut off once the answer stops moving, not kept for ever. */
+    @Test fun aClientThatStopsReadingIsCutOff() {
+        val f = server().also { it.writeStallMs = 200 }
+        val e = f.add("film.mp4", "video/mp4", Zeros(256L shl 20))
+        val s = Socket().apply { receiveBufferSize = 4096; connect(java.net.InetSocketAddress("127.0.0.1", f.port)) }
+        s.use {
+            it.getOutputStream().write("GET ${e.path} HTTP/1.1\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+            assertTrue(waitFor { f.openConnections == 1 && e.bytesServed.get() > 0 })
+            assertTrue("the stalled answer kept its connection (${e.bytesServed.get()} bytes out)", waitFor { f.openConnections == 0 })
+            assertTrue(e.bytesServed.get() < 256L shl 20)
+        }
     }
 }
