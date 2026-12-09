@@ -43,13 +43,19 @@ class FilterEngine internal constructor(
      * One request: its URL, the type (see [T]), the page it belongs to and, when known, the frame that made it (its
      * Referer). The frame only widens exceptions (see the class comment).
      *
-     * It carries the matching budget ([STEP_BUDGET]) that [check] and [redirectFor] share, so one request costs at
-     * most that much however long its URL is. Use a Request from one thread at a time.
+     * It carries the matching budgets: each pass over the rules ([check]'s blocks and its exceptions, [redirectFor])
+     * has its own ([STEP_BUDGET], [EXCEPTION_BUDGET], [REDIRECT_BUDGET]), so one request costs at most their sum
+     * however long its URL is, and a long URL that uses up the block pass still leaves the exceptions their own.
+     * Use a Request from one thread at a time.
      */
     class Request(val url: String, val type: Int, pageUrl: String, frameUrl: String? = null) {
-        /** Matching steps this request may still take. */
+        /** Matching steps the current pass may still take. */
         internal var stepsLeft: Long = STEP_BUDGET
-        /** The budget ran out: a rule may have been left unchecked, so nothing about this request is certain. */
+        /** The current pass ran out of steps: a rule of it may have been left unchecked. */
+        internal var stopped: Boolean = false
+        /** Matching steps taken over all passes (tests). */
+        internal var stepsUsed: Long = 0
+        /** Some pass ran out of steps (see [check] for what that changes). */
         var gaveUp: Boolean = false
             internal set
         val lower: String = url.lowercase()
@@ -75,6 +81,9 @@ class FilterEngine internal constructor(
             frameSuffixes = frameHost?.let { suffixes(it) }
         }
 
+        /** Starts a pass over the rules with [budget] steps. */
+        internal fun pass(budget: Long) { stepsLeft = budget; stopped = false }
+
         private fun hostOf(u: String): String { val pr = Domains.hostRange(u); return u.substring(pr.first, pr.last + 1).lowercase() }
         private fun suffixes(h: String) = Domains.suffixStarts(h).map { Domains.hash(h, it) }.toLongArray()
     }
@@ -82,32 +91,37 @@ class FilterEngine internal constructor(
     enum class Verdict { NONE, BLOCK, ALLOW }
 
     /**
-     * Should this request be blocked at [level]? Standard blocks cross-site requests only, like Brave's default. When
-     * the request's matching budget runs out (a long crafted URL) before the answer is certain, the answer is
-     * [Verdict.NONE]: a budget stop never blocks.
+     * Should this request be blocked at [level]? Standard blocks cross-site requests only, like Brave's default.
+     *
+     * A long crafted URL can use up a pass's steps. In the block pass that only ends the search for an `important`
+     * rule: a block rule already found (a host-list rule is found first, with the whole budget) stays found. The
+     * exceptions then get their own budget; when that runs out the answer is [Verdict.NONE], so a stop never blocks a
+     * request an unchecked exception might allow.
      */
     fun check(r: Request, level: Level): Verdict {
         if (level == Level.OFF) return Verdict.NONE
         if (level == Level.STANDARD && !r.thirdParty) return Verdict.NONE
-        val b = find(block, r, exception = false) { block.flags[it] and F_REDIRECT_ONLY == 0 }
+        r.pass(STEP_BUDGET)
+        val b = find(block, r, exception = false, want = { block.flags[it] and F_REDIRECT_ONLY == 0 })
         if (b < 0) return Verdict.NONE
         if (block.flags[b] and F_IMPORTANT != 0) return Verdict.BLOCK
-        if (r.gaveUp) return Verdict.NONE
-        val a = find(allow, r, exception = true) { true }
+        r.pass(EXCEPTION_BUDGET)
+        val a = find(allow, r, exception = true)
         return when {
             a >= 0 -> Verdict.ALLOW
-            r.gaveUp -> Verdict.NONE
+            r.stopped -> Verdict.NONE
             else -> Verdict.BLOCK
         }
     }
 
     /**
      * For a request [check] blocked: the neutral resource a `redirect=`/`redirect-rule=` rule asks to answer instead of
-     * an error (an empty script, a transparent GIF, …), or null for a plain block.
+     * an error (an empty script, a transparent GIF, …), or null for a plain block. It has its own budget and looks at
+     * redirect rules only; when the budget runs out, the block stays a plain block.
      */
     fun redirectFor(r: Request): Redirect? {
-        // shares what is left of the request's budget; when it runs out, the block stays a plain block
-        val id = find(block, r, exception = false) { block.flags[it] and F_RESOURCE != 0 }
+        r.pass(REDIRECT_BUDGET)
+        val id = find(block, r, exception = false, want = { block.flags[it] and F_RESOURCE != 0 })
         return if (id < 0) null else Redirect.ofFlags(block.flags[id])
     }
 
@@ -115,22 +129,30 @@ class FilterEngine internal constructor(
     fun pageFlags(pageUrl: String): Int {
         val r = Request(pageUrl, T.DOCUMENT, pageUrl)
         var out = 0
-        find(allow, r, exception = true, typeCheck = false) { id ->
+        find(allow, r, exception = true, typeCheck = false, onMatch = { id ->
             val f = allow.flags[id]
             if (f and T.DOCUMENT != 0) out = out or PAGE_ALLOWED
             if (f and F_GENERICHIDE != 0) out = out or PAGE_GENERICHIDE
             if (f and F_ELEMHIDE != 0) out = out or PAGE_ELEMHIDE
             false // keep looking
-        }
+        })
         return out
     }
 
-    /** A navigation to a known ad/malware page (`$document` block rules), e.g. a pop-under. */
+    /**
+     * A navigation to a known ad/malware page (`$document` block rules), e.g. a pop-under. Budgets as in [check]: a
+     * block found stays found, and the navigation goes ahead only when an exception allows it or the exception pass ran
+     * out of steps.
+     */
     fun blocksDocument(url: String, fromPage: String): Boolean {
         val r = Request(url, T.DOCUMENT, fromPage)
-        val b = find(block, r, exception = false) { id -> block.flags[id] and T.DOCUMENT != 0 && block.flags[id] and F_REDIRECT_ONLY == 0 }
-        if (b < 0 || r.gaveUp && block.flags[b] and F_IMPORTANT == 0) return false
-        return find(allow, r, exception = true) { id -> allow.flags[id] and T.DOCUMENT != 0 } < 0 && !r.gaveUp
+        r.pass(STEP_BUDGET)
+        val b = find(block, r, exception = false, want = { id -> block.flags[id] and T.DOCUMENT != 0 && block.flags[id] and F_REDIRECT_ONLY == 0 })
+        if (b < 0) return false
+        if (block.flags[b] and F_IMPORTANT != 0) return true
+        r.pass(EXCEPTION_BUDGET)
+        val a = find(allow, r, exception = true, want = { id -> allow.flags[id] and T.DOCUMENT != 0 })
+        return a < 0 && !r.stopped
     }
 
     /** Is the host (or a parent) on a host list as a plain `||host^` rule (the Cast list hides those). */
@@ -199,19 +221,23 @@ class FilterEngine internal constructor(
     // ---------------------------------------------------------------------------------------------- matching
 
     /**
-     * First filter of [idx] matching [r] and [accept], or -1. Important block filters are returned first. [exception]:
-     * [idx] holds exceptions (they also match on the requesting frame and on any type the request may be). Stops early
-     * when the request's budget runs out ([Request.gaveUp]).
+     * First filter of [idx] that [want] takes (a check of its flags, done before matching, so the rules it leaves out
+     * cost no steps), that matches [r] and that [onMatch] accepts, or -1. Important block filters are returned first.
+     * [exception]: [idx] holds exceptions (they also match on the requesting frame and on any type the request may
+     * be). Stops early when the pass's budget runs out ([Request.stopped]), with what it found so far.
      */
-    private inline fun find(idx: NetIndex, r: Request, exception: Boolean, typeCheck: Boolean = true, accept: (Int) -> Boolean): Int {
+    private inline fun find(
+        idx: NetIndex, r: Request, exception: Boolean, typeCheck: Boolean = true,
+        want: (Int) -> Boolean = { true }, onMatch: (Int) -> Boolean = { true },
+    ): Int {
         var found = -1
         // 1. plain host rules, via the request host and its parents
         val host = r.host
         for (s in Domains.suffixStarts(host)) {
             var id = idx.lookupHost(Domains.hash(host, s))
             while (id >= 0) {
-                if (r.gaveUp) return found
-                if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
+                if (r.stopped) return found
+                if (want(id) && matches(idx, id, r, typeCheck, exception) && onMatch(id)) {
                     if (idx.flags[id] and F_IMPORTANT != 0) return id
                     if (found < 0) found = id
                 }
@@ -232,9 +258,9 @@ class FilterEngine internal constructor(
             if (!(seen ?: SlotSet().also { seen = it }).add(slot)) continue
             val end = idx.tokStart[slot] + idx.tokCount[slot]
             for (k in idx.tokStart[slot] until end) {
-                if (r.gaveUp) return found
+                if (r.stopped) return found
                 val id = idx.tokIds[k]
-                if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
+                if (want(id) && matches(idx, id, r, typeCheck, exception) && onMatch(id)) {
                     if (idx.flags[id] and F_IMPORTANT != 0) return id
                     if (found < 0) found = id
                 }
@@ -242,8 +268,8 @@ class FilterEngine internal constructor(
         }
         // 3. the few rules without a usable token
         for (id in idx.untok) {
-            if (r.gaveUp) return found
-            if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
+            if (r.stopped) return found
+            if (want(id) && matches(idx, id, r, typeCheck, exception) && onMatch(id)) {
                 if (idx.flags[id] and F_IMPORTANT != 0) return id
                 if (found < 0) found = id
             }
@@ -254,7 +280,8 @@ class FilterEngine internal constructor(
     private fun matches(idx: NetIndex, id: Int, r: Request, typeCheck: Boolean, exception: Boolean): Boolean {
         // every rule looked at costs a step, also one its type or domains rule out
         r.stepsLeft -= Pattern.RULE
-        if (r.stepsLeft < 0) { r.gaveUp = true; return false }
+        r.stepsUsed += Pattern.RULE
+        if (r.stepsLeft < 0) { r.stopped = true; r.gaveUp = true; return false }
         val f = idx.flags[id]
         if (typeCheck && !typeOk(f, r.type, exception)) return false
         val ref = idx.domRef[id]
@@ -268,7 +295,8 @@ class FilterEngine internal constructor(
         val text = if (f and F_MATCH_CASE != 0) r.url else r.lower
         val res = Pattern.scan(pool, idx.patOff[id], len, f, text, r.hostStart, r.hostEnd, r.stepsLeft)
         r.stepsLeft -= res ushr 2
-        if (res and 3L == Pattern.GAVE_UP) { r.gaveUp = true; return false }
+        r.stepsUsed += res ushr 2
+        if (res and 3L == Pattern.GAVE_UP) { r.stopped = true; r.gaveUp = true; return false }
         return res and 3L == Pattern.MATCH
     }
 
@@ -317,10 +345,14 @@ class FilterEngine internal constructor(
         const val F_RESOURCE = 0xF shl RESOURCE_SHIFT
 
         /**
-         * Matching steps one request may take over all its rules (see [Pattern.scan]; a few ms on a phone-class
-         * core). Everyday URLs take a small part of it; only long crafted ones get near it.
+         * Matching steps of a request's block pass (see [Pattern.scan]; a few ms on a phone-class core). Everyday URLs
+         * take a small part of it; only long crafted ones get near it.
          */
         const val STEP_BUDGET = 1L shl 26
+        /** Steps of the exception pass: its own, so a block pass that ran out leaves the exceptions theirs. */
+        const val EXCEPTION_BUDGET = STEP_BUDGET / 4
+        /** Steps of [redirectFor]'s pass (it matches redirect rules only, so it rarely needs many). */
+        const val REDIRECT_BUDGET = STEP_BUDGET / 4
 
         const val PAGE_ALLOWED = 1
         const val PAGE_GENERICHIDE = 2
@@ -472,7 +504,7 @@ enum class Redirect(val mime: String, private val body: ByteArray, vararg val na
  * Linear: the parts between stars are matched left to right, each at its first place after the previous one. That
  * is enough because every part but the pattern's last character takes a fixed number of characters, so an earlier
  * place never leaves less to match. Every character looked at costs steps; past the given budget the scan gives up
- * ([GAVE_UP]), and the request's other rules share what is left of the budget ([FilterEngine.STEP_BUDGET]).
+ * ([GAVE_UP]), and the other rules of the same pass share what is left of its budget ([FilterEngine.STEP_BUDGET]).
  */
 internal object Pattern {
     private fun sep(c: Char) = !(c.isLetterOrDigit() || c == '_' || c == '-' || c == '.' || c == '%')

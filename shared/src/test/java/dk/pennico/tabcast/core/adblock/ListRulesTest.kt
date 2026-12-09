@@ -181,7 +181,7 @@ class ListRulesTest {
     }
 
     /** A long URL made of pieces of real list rules (each piece matches a token's rules) costs one budget per request. */
-    private fun crafted(size: Int): String {
+    private fun crafted(size: Int, start: String = "https://img.example.net/x?"): String {
         val pats = ArrayList<String>()
         for (f in dir.listFiles { f -> f.name.endsWith(".txt") && f.name != "lists.txt" }!!.sortedBy { it.name }) for (l in f.readLines()) {
             if (l.length <= 6 || l.startsWith("!") || l.startsWith("@@") || l.startsWith("|") || l.contains("#")) continue
@@ -189,7 +189,7 @@ class ListRulesTest {
             if (p.startsWith("/") && p.endsWith("/")) continue
             pats += p.replace("*", "").replace("^", "").dropLast(1)
         }
-        val sb = StringBuilder("https://img.example.net/x?")
+        val sb = StringBuilder(start)
         var i = 0
         while (sb.length < size) sb.append(pats[i++ % pats.size]).append('&')
         return sb.toString()
@@ -203,14 +203,53 @@ class ListRulesTest {
         val v = lists.check(r, AGGRESSIVE)
         val red = lists.redirectFor(r)
         val ms = (System.nanoTime() - t0) / 1_000_000
-        println("ADBLOCK ${url.length} chars of rule pieces: $v, ${FilterEngine.STEP_BUDGET - r.stepsLeft} steps, $ms ms")
-        // the whole request (block pass, exception pass, redirect) stopped at the budget, and a stop never blocks
+        println("ADBLOCK ${url.length} chars of rule pieces: $v, $red, ${r.stepsUsed} steps, $ms ms")
+        // every pass (blocks, exceptions, redirect) stops at its own budget
         assertTrue("gave up", r.gaveUp)
-        assertEquals(NONE, v)
-        assertNull(red)
-        assertTrue("${FilterEngine.STEP_BUDGET - r.stepsLeft} steps", r.stepsLeft > -url.length)
+        val most = FilterEngine.STEP_BUDGET + FilterEngine.EXCEPTION_BUDGET + FilterEngine.REDIRECT_BUDGET
+        assertTrue("${r.stepsUsed} steps", r.stepsUsed < most + 3L * url.length)
         // a generous bound (a few ms here; it took about 2 s before the budget was per request)
         assertTrue("$ms ms", ms < 1000)
+    }
+
+    /**
+     * A long URL that uses up the block pass's budget keeps the block it already found: a host-list rule is found
+     * first, and running out later only means an important rule may have been missed.
+     */
+    @Test fun blockPassStopKeepsTheBlockFound() {
+        val page = "https://news.example.org/"
+        // the shipped lists: an ad server on a host list (||adnxs.com^) with a long query of rule pieces
+        line("||adnxs.com^")
+        for (size in listOf(8_000, 16_000, 64_000)) {
+            val url = crafted(size, "https://ib.adnxs.com/ut/v3?")
+            val r = FilterEngine.Request(url, T.SCRIPT, page)
+            assertEquals("${url.length} chars", BLOCK, engine.check(r, STANDARD))
+            if (size >= 16_000) assertTrue("${url.length} chars: block pass ran out", r.gaveUp)
+        }
+        // a redirect rule's neutral answer stays too
+        line("||go.oclasrv.com/apu.php\$script,redirect=noopjs")
+        val r = FilterEngine.Request(crafted(64_000, "https://go.oclasrv.com/apu.php?zoneid=1&"), T.SCRIPT, page)
+        assertEquals(BLOCK, engine.check(r, STANDARD))
+        assertEquals(Redirect.NOOP_JS, engine.redirectFor(r))
+        // a small list whose block pass surely runs out: 3000 rules that each scan the whole long query
+        val rules = (0 until 3000).map { "/bx$it-*/zz^\$script,document" }
+        val e = only(
+            "||ads.example.net^", "||pop.example.net^\$document", "@@||ads.example.net/ok/", "||red.example.net^\$script,redirect=noopjs",
+            *rules.toTypedArray(),
+        )
+        val q = (0 until 3000).joinToString("&") { "bx$it-=1" } + "&" + "y".repeat(20_000) + "&zz"
+        val long = FilterEngine.Request("https://ads.example.net/a.js?$q", T.SCRIPT, page)
+        assertEquals(BLOCK, e.check(long, STANDARD))
+        assertTrue("block pass ran out", long.gaveUp)
+        // the redirect answer has its own budget too
+        val red = FilterEngine.Request("https://red.example.net/a.js?$q", T.SCRIPT, page)
+        assertEquals(BLOCK, e.check(red, STANDARD))
+        assertTrue("block pass ran out", red.gaveUp)
+        assertEquals(Redirect.NOOP_JS, e.redirectFor(red))
+        // the exceptions still get looked at
+        assertEquals(ALLOW, e.check(FilterEngine.Request("https://ads.example.net/ok/a.js?$q", T.SCRIPT, page), STANDARD))
+        // and a navigation to an ad page stays blocked
+        assertTrue("long navigation", e.blocksDocument("https://pop.example.net/a.html?$q", page))
     }
 
     /** When the exception pass runs out of budget after a block was found, the request passes. */
@@ -221,7 +260,7 @@ class ListRulesTest {
         val page = "https://news.example.org/"
         val r = FilterEngine.Request("https://ads.example.net/a.js?$q", T.SCRIPT, page)
         assertEquals(NONE, e.check(r, STANDARD))
-        assertTrue("gave up", r.gaveUp)
+        assertTrue("gave up", r.gaveUp && r.stopped)
         // an important block needs no exception pass
         assertEquals(BLOCK, e.check(FilterEngine.Request("https://strong.example.net/a.js?$q", T.SCRIPT, page), STANDARD))
         // a short URL to the same host: blocked as before
@@ -250,7 +289,7 @@ class ListRulesTest {
                 engine.check(r, AGGRESSIVE)
                 engine.redirectFor(r)
                 assertFalse(u, r.gaveUp)
-                most = maxOf(most, FilterEngine.STEP_BUDGET - r.stepsLeft)
+                most = maxOf(most, r.stepsUsed)
             }
         }
         println("ADBLOCK everyday URLs: at most $most steps")
