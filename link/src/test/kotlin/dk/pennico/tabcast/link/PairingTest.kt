@@ -52,9 +52,9 @@ class PairingTest {
         for (left in 4 downTo 1) assertEquals(left, (p.pair(wrong, "x", "web") as Pairing.Result.Wrong).triesLeft)
         assertTrue(p.pair(wrong, "x", "web") is Pairing.Result.Locked)
         assertTrue(p.pair(pin, "x", "web") is Pairing.Result.Locked)   // the right one is too late now
-        assertNull(p.showPin("again"))                                  // no new PIN while locked
+        assertNull(p.showPin("again", fromDevice = true))               // no new PIN for a device while locked
         now += Pairing.LOCK_MS + 1
-        val pin2 = p.showPin("again")!!
+        val pin2 = p.showPin("again", fromDevice = true)!!
         assertTrue(p.pair(pin2, "x", "web") is Pairing.Result.Ok)
     }
 
@@ -68,6 +68,78 @@ class PairingTest {
         val n = shown.size
         assertNotNull(p.showPin("knock", fromDevice = true))           // > KNOCK_MS later: fine
         assertEquals(n + 1, shown.size)
+    }
+
+    private fun lockOut(): Pairing.Result.Locked {
+        val pin = p.currentPin!!
+        val wrong = if (pin == "123456") "654321" else "123456"
+        var r: Pairing.Result
+        do r = p.pair(wrong, "x", "web") while (r is Pairing.Result.Wrong)
+        return r as Pairing.Result.Locked
+    }
+
+    /** Each lockout lasts twice as long; after three, a device can't make the TV show a PIN any more. */
+    @Test fun lockoutsEscalate() {
+        val waits = ArrayList<Int>()
+        for (i in 0 until Pairing.DEVICE_LOCKOUTS) {
+            assertNotNull("PIN $i", p.showPin("a device wants to pair", fromDevice = true))
+            val r = lockOut()
+            waits += r.seconds
+            now += r.seconds * 1000L - 1
+            assertNull(p.showPin("too early", fromDevice = true))
+            assertTrue(p.pair("000000", "x", "web") is Pairing.Result.Locked)
+            now += 1
+        }
+        assertEquals(listOf(60, 120, 240), waits)
+        // Three lockouts: devices get no PIN any more, however long they wait.
+        now += 24 * 3600_000L
+        assertNull(p.showPin("a device wants to pair", fromDevice = true))
+        assertTrue(p.pair("000000", "x", "web") is Pairing.Result.NoPin)
+        // "Pair a device" on the TV shows one and starts the count again.
+        assertNotNull(p.showPin("Pair a device"))
+        assertEquals(60, lockOut().seconds)
+        now += 60_000
+        assertNotNull(p.showPin("a device wants to pair", fromDevice = true))
+        assertEquals(3600_000L, Pairing.lockMs(6))
+        assertEquals(3600_000L, Pairing.lockMs(40))
+        assertEquals(1920_000L, Pairing.lockMs(5))
+    }
+
+    /** The TV's own "Pair a device" ends a lock at once; a success also resets the count. */
+    @Test fun theTvsOwnPairButtonEndsALock() {
+        p.showPin("a device", fromDevice = true)
+        lockOut()
+        val pin = p.showPin("Pair a device")!!
+        assertTrue(p.pair(pin, "x", "web") is Pairing.Result.Ok)
+        now += Pairing.KNOCK_MS
+        p.showPin("a device", fromDevice = true)
+        assertEquals(60, lockOut().seconds)                // counting from the start again after the success
+        now += 60_000
+        p.showPin("a device", fromDevice = true)
+        assertEquals(120, lockOut().seconds)
+        // a device that pairs after a lockout also starts the count again
+        now += 120_000
+        assertTrue(p.pair(p.showPin("a device", fromDevice = true)!!, "y", "web") is Pairing.Result.Ok)
+        now += Pairing.KNOCK_MS
+        p.showPin("a device", fromDevice = true)
+        assertEquals(60, lockOut().seconds)
+    }
+
+    /** Someone on the Wi-Fi who keeps asking for PINs and guessing gets a handful of tries a day, not thousands. */
+    @Test fun guessesPerDayAreFew() {
+        var guesses = 0
+        var pins = 0
+        val end = now + 24 * 3600_000L
+        while (now < end) {
+            if (p.showPin("a device", fromDevice = true) != null) pins++
+            if (p.currentPin != null) {
+                var r: Pairing.Result
+                do { r = p.pair("000000", "x", "web"); guesses++ } while (r is Pairing.Result.Wrong)
+            }
+            now += 1000
+        }
+        assertTrue("$guesses guesses", guesses <= Pairing.DEVICE_LOCKOUTS * Pairing.TRIES)
+        assertTrue("$pins PINs", pins <= Pairing.DEVICE_LOCKOUTS)
     }
 
     @Test fun tokensSurviveARestart() {
@@ -153,6 +225,7 @@ class MiniHttpTest {
         assertEquals("hi a b tok", c1.inputStream.bufferedReader().readText())
         val c2 = URL("$base/echo").openConnection() as HttpURLConnection
         c2.requestMethod = "POST"; c2.doOutput = true
+        c2.setRequestProperty("Content-Type", "application/json")
         c2.outputStream.write("""{"url":"https://x"}""".toByteArray())
         assertEquals(200, c2.responseCode)
         assertEquals("""{"url":"https://x"}""", c2.inputStream.bufferedReader().readText())

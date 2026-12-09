@@ -11,7 +11,10 @@ import java.util.Base64
  * HELLO, HTTP header or cookie). The TV keeps only SHA-256 hashes of the tokens; each device can be removed on the TV.
  *
  * Guessing is rate-limited: a PIN is valid for [PIN_MS] and [TRIES] attempts; after that it is gone, and pairing is
- * locked for [LOCK_MS]. A new PIN appears only on the TV's screen, so someone else on the same Wi-Fi can't pair.
+ * locked for [LOCK_MS], twice as long after each further lockout up to [MAX_LOCK_MS]. After [DEVICE_LOCKOUTS] lockouts a
+ * device can no longer make the TV show a PIN: only "Pair a device" on the TV can, which also ends the lock and starts
+ * the count again (as does a successful pairing). A new PIN appears only on the TV's screen, so someone else on the
+ * same Wi-Fi can't pair.
  */
 class Pairing(private val store: Store, private val clock: () -> Long = System::currentTimeMillis,
               private val random: SecureRandom = SecureRandom()) {
@@ -37,6 +40,7 @@ class Pairing(private val store: Store, private val clock: () -> Long = System::
     private var pinUntil = 0L
     private var tries = 0
     private var lockedUntil = 0L
+    private var lockouts = 0
     private var lastShown = 0L
 
     /** The TV shows (PIN, reason) or hides (null) the code. Called with the lock not held. */
@@ -46,13 +50,19 @@ class Pairing(private val store: Store, private val clock: () -> Long = System::
 
     /**
      * Shows a PIN on the TV (a new one unless one is still valid). [reason] says who asked ("Pair a device" on the TV,
-     * or "a device at 192.0.2.10 wants to pair"). Device requests are limited to one per [KNOCK_MS]. Null while locked.
+     * or "a device at 192.0.2.10 wants to pair"). Device requests are limited to one per [KNOCK_MS]; they get null
+     * while pairing is locked and after [DEVICE_LOCKOUTS] lockouts. The TV's own request ([fromDevice] false) always
+     * shows one: it ends a lock.
      */
     fun showPin(reason: String, fromDevice: Boolean = false): String? {
         val shown: String
         synchronized(lock) {
             val now = clock()
-            if (now < lockedUntil) return null
+            if (fromDevice) {
+                if (now < lockedUntil || lockouts >= DEVICE_LOCKOUTS) return null
+            } else {
+                lockedUntil = 0; lockouts = 0   // someone at the TV asks: whoever was guessing is shut out again
+            }
             val cur = pin?.takeIf { now < pinUntil }
             if (cur != null) return cur
             if (fromDevice && now - lastShown < KNOCK_MS) return null
@@ -78,14 +88,18 @@ class Pairing(private val store: Store, private val clock: () -> Long = System::
             val p = pin?.takeIf { now < pinUntil } ?: return Result.NoPin
             if (!MessageDigest.isEqual(p.toByteArray(), entered.filter { it.isDigit() }.toByteArray())) {
                 tries++
-                if (tries >= TRIES) { pin = null; lockedUntil = now + LOCK_MS; hide = true; result = Result.Locked((LOCK_MS / 1000).toInt()) }
+                if (tries >= TRIES) {
+                    val ms = lockMs(lockouts)
+                    lockouts++
+                    pin = null; lockedUntil = now + ms; hide = true; result = Result.Locked((ms / 1000).toInt())
+                }
                 else result = Result.Wrong(TRIES - tries)
             } else {
                 val token = newToken()
                 val d = Device(newToken().take(12), name.trim().take(60).ifEmpty { "device" }, kind.take(20), hash(token), now, now)
                 devices.add(d)
                 store.save(devices.toList())
-                pin = null; hide = true
+                pin = null; hide = true; lockouts = 0
                 result = Result.Ok(token, d)
             }
         }
@@ -131,7 +145,13 @@ class Pairing(private val store: Store, private val clock: () -> Long = System::
         const val PIN_MS = 120_000L
         const val TRIES = 5
         const val LOCK_MS = 60_000L
+        const val MAX_LOCK_MS = 60 * 60_000L
+        /** Lockouts after which only the TV's own "Pair a device" shows a PIN. */
+        const val DEVICE_LOCKOUTS = 3
         const val KNOCK_MS = 10_000L
+
+        /** How long the lockout after [before] earlier ones lasts: 60 s, then doubling, at most an hour. */
+        fun lockMs(before: Int): Long = if (before >= 6) MAX_LOCK_MS else minOf(MAX_LOCK_MS, LOCK_MS shl before)
 
         fun hash(token: String): String = MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).joinToString("") { "%02x".format(it) }
     }

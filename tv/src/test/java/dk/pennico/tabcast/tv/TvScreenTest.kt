@@ -202,6 +202,7 @@ class TvScreenTest {
         val conn = URL("http://127.0.0.1:${a.webPort}/api/forget-logins").openConnection() as HttpURLConnection
         conn.requestMethod = "POST"; conn.doOutput = true
         conn.setRequestProperty("X-Requested-With", "tabcast")
+        conn.setRequestProperty("Content-Type", "application/json")
         conn.outputStream.write("{}".toByteArray())
         assertEquals(401, conn.responseCode)
         c.pause().stop().destroy()

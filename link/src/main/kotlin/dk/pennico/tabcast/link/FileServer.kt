@@ -12,7 +12,11 @@ import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -22,6 +26,9 @@ import java.util.concurrent.atomic.AtomicLong
  * Only paths with a live random id are served (`/f/<32 hex>/<name>`); nothing else on the tablet is reachable, so it
  * is not an open file server on the Wi-Fi. GET and HEAD; `Range: bytes=a-b`, `a-`, `-n`. Pure JVM (tested on the
  * server together with [FilmCache]).
+ *
+ * Limits: at most [MAX_CONNECTIONS] connections at a time (more get 503 at once); a request head of at most
+ * [Http.MAX_HEADERS] headers and [Http.MAX_HEAD] bytes that must arrive within [headDeadlineMs] once it started.
  */
 class FileServer(private val log: (String) -> Unit = {}) {
     /** What one cast serves: positional reads, safe from several threads at once (FileChannel.read(buf, pos)). */
@@ -39,7 +46,13 @@ class FileServer(private val log: (String) -> Unit = {}) {
     }
 
     private val entries = ConcurrentHashMap<String, Entry>()
-    private val pool = Executors.newCachedThreadPool { r -> Thread(r, "file-server").apply { isDaemon = true } }
+    private val pool = ThreadPoolExecutor(0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, SynchronousQueue()) { r ->
+        Thread(r, "file-server").apply { isDaemon = true }
+    }
+    private val watchdog = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "file-server-deadline").apply { isDaemon = true } }
+        .apply { removeOnCancelPolicy = true }
+    /** The whole request head must arrive within this time once its first byte came. */
+    internal var headDeadlineMs: Long = 10_000
     @Volatile private var server: ServerSocket? = null
     val bytesServed = AtomicLong()
     val port: Int get() = server?.localPort ?: -1
@@ -50,7 +63,7 @@ class FileServer(private val log: (String) -> Unit = {}) {
         server?.let { if (!it.isClosed) return it.localPort }
         val ss = try { ServerSocket(preferredPort) } catch (e: IOException) { ServerSocket(0) }
         server = ss
-        pool.execute { acceptLoop(ss) }
+        Thread({ acceptLoop(ss) }, "file-server-accept").apply { isDaemon = true }.start()
         log("file server listening on ${ss.localPort}")
         return ss.localPort
     }
@@ -81,7 +94,11 @@ class FileServer(private val log: (String) -> Unit = {}) {
     private fun acceptLoop(ss: ServerSocket) {
         while (!ss.isClosed) {
             val s = try { ss.accept() } catch (e: IOException) { break }
-            pool.execute { handle(s) }
+            try { pool.execute { handle(s) } } catch (e: RejectedExecutionException) {
+                // All connection threads are busy: refuse this one instead of starting more.
+                try { s.soTimeout = 1000; s.getOutputStream().write(BUSY) } catch (_: IOException) {}
+                try { s.close() } catch (_: IOException) {}
+            }
         }
     }
 
@@ -92,13 +109,21 @@ class FileServer(private val log: (String) -> Unit = {}) {
             val input = BufferedInputStream(sock.getInputStream(), 8192)
             val out = BufferedOutputStream(sock.getOutputStream(), 64 shl 10)
             while (true) {
-                val req = Http.readRequest(input) ?: break
+                // Wait (up to the socket timeout) for the next request, then give its head a deadline of its own.
+                input.mark(1)
+                if (input.read() < 0) break
+                input.reset()
+                val timer = watchdog.schedule({ try { sock.close() } catch (_: IOException) {} }, headDeadlineMs, TimeUnit.MILLISECONDS)
+                val req = try { Http.readRequest(input) } finally { timer.cancel(false) } ?: break
                 val keep = serve(req, out)
                 out.flush()
                 if (!keep || req.headers["connection"].equals("close", true)) break
             }
         } catch (_: SocketTimeoutException) {
         } catch (_: IOException) {
+        } catch (e: Throwable) {
+            // Nothing leaves a connection's thread (on Android that would end the app).
+            log("file server: $e")
         } finally {
             try { sock.close() } catch (_: IOException) {}
         }
@@ -139,6 +164,9 @@ class FileServer(private val log: (String) -> Unit = {}) {
     }
 
     companion object {
+        const val MAX_CONNECTIONS = 16
+        private val BUSY = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .toByteArray(Charsets.ISO_8859_1)
         private val rnd = SecureRandom()
         fun randomId(): String = ByteArray(16).also { rnd.nextBytes(it) }.joinToString("") { "%02x".format(it) }
     }
@@ -161,15 +189,27 @@ internal object Http {
         }
     }
 
+    const val MAX_HEADERS = 100
+    const val MAX_HEAD = 32 shl 10
+
+    /** One request head: at most [MAX_HEADERS] header lines and [MAX_HEAD] bytes in all, else IOException. */
     fun readRequest(input: InputStream): Request? {
         var line = readLine(input) ?: return null
-        while (line.isEmpty()) line = readLine(input) ?: return null
+        var total = line.length
+        while (line.isEmpty()) {
+            line = readLine(input) ?: return null
+            total += line.length + 2
+            if (total > MAX_HEAD) throw IOException("request head too large")
+        }
         val parts = line.split(' ')
         if (parts.size < 2) throw IOException("bad request line")
         val headers = HashMap<String, String>()
+        var count = 0
         while (true) {
             val h = readLine(input) ?: break
             if (h.isEmpty()) break
+            total += h.length + 2
+            if (++count > MAX_HEADERS || total > MAX_HEAD) throw IOException("request head too large")
             val i = h.indexOf(':')
             if (i > 0) headers[h.substring(0, i).trim().lowercase()] = h.substring(i + 1).trim()
         }
@@ -216,6 +256,6 @@ internal object Http {
 
     private fun reason(code: Int) = when (code) {
         200 -> "OK"; 206 -> "Partial Content"; 404 -> "Not Found"; 405 -> "Method Not Allowed"
-        416 -> "Range Not Satisfiable"; else -> "Status"
+        416 -> "Range Not Satisfiable"; 503 -> "Service Unavailable"; else -> "Status"
     }
 }
