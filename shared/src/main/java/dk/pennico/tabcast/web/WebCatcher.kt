@@ -41,7 +41,6 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.lang.ref.WeakReference
 import java.util.Collections
-import java.util.concurrent.ConcurrentHashMap
 
 /** What [WebCatcher] needs from the app it runs in (Tab Cast on the tablet, Tab Cast TV). Read on the main thread. */
 interface CatcherHost {
@@ -74,7 +73,11 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
     private val probed: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val diagSeen: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val probeSem = Semaphore(3)
-    private val frames = ConcurrentHashMap<String, JavaScriptReplyProxy>()
+    // Frames' reply channels (main thread): the main frame's, the playing frame's, and every frame's (for commands to
+    // all frames; a page with very many frames gets its first [MAX_FRAMES]).
+    private var topReply: JavaScriptReplyProxy? = null
+    private var playingReply: JavaScriptReplyProxy? = null
+    private val replies = LinkedHashSet<JavaScriptReplyProxy>()
     private var rules: List<SiteRule> = emptyList()
     private val ruleHandlers = ArrayList<ScriptHandler>()
     private var injectHandler: ScriptHandler? = null
@@ -168,8 +171,7 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         main.removeCallbacksAndMessages(null)
         pending = false
         yt?.job?.cancel(); yt = null
-        frames.clear()
-        playingOrigin = null
+        forgetFrames()
         ruleHandlers.forEach { try { it.remove() } catch (_: Throwable) {} }
         ruleHandlers.clear()
         try { injectHandler?.remove() } catch (_: Throwable) {}
@@ -185,6 +187,9 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
     }
 
     companion object {
+        /** At most this many frames' reply channels are kept per page. */
+        private const val MAX_FRAMES = 64
+
         /** The hook set on the process-wide service-worker controller last (it has one for all WebViews). */
         private var serviceWorkerOwner: ServiceWorkerHook? = null
 
@@ -232,8 +237,7 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         if (Urls.stripFragment(url) == Urls.stripFragment(session.pageUrl)) return
         if (adRequests.get() > 0 && adLevel != Level.OFF) AppLog.i("ad blocking: ${adSummary()}")
         adBlocked.set(0); adRequests.set(0)
-        frames.clear()
-        playingOrigin = null
+        forgetFrames()
         probed.clear()
         diagSeen.clear()
         yt?.let { if (Urls.stripFragment(it.pageUrl) != Urls.stripFragment(url)) { it.job?.cancel(); yt = null } }
@@ -281,14 +285,19 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
     /** One line about the current page's blocking, for the log. */
     fun adSummary(): String = "${adBlocked.get()} of ${adRequests.get()} requests blocked on ${Urls.host(session.pageUrl)} (${adLevel.label})"
 
-    /** Origin of the frame whose video played last: where player commands go. */
-    @Volatile var playingOrigin: String? = null
+    /** Key (see [JsEvent.frameKey]) of the frame whose video played last: where player commands go. */
+    @Volatile internal var playingFrame: String? = null
         private set
 
-    /** Where a message came from, as the WebView reports it (null on the old JavaScript-interface path). */
-    private class Source(val origin: String, val isMainFrame: Boolean)
+    private fun forgetFrames() {
+        topReply = null; playingReply = null; playingFrame = null
+        replies.clear()
+    }
 
-    private fun onMessage(data: String?, reply: JavaScriptReplyProxy?, source: Source? = null) {
+    /** Where a message came from, as the WebView reports it (null on the old JavaScript-interface path). */
+    internal class Source(val origin: String, val isMainFrame: Boolean)
+
+    internal fun onMessage(data: String?, reply: JavaScriptReplyProxy?, source: Source? = null) {
         if (disposed) return
         if (data != null && data.contains("\"t\":\"state\"")) {
             try {
@@ -302,9 +311,21 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         if (data != null && reply != null && (data.contains("\"t\":\"css?\"") || data.contains("\"t\":\"keys\""))) { cosmetic(data, reply, source); return }
         val parsed = JsEvent.parse(data ?: return) ?: return
         val e = if (source == null) parsed else parsed.fromSource(source.origin, source.isMainFrame, session.pageUrl)
-        // A frame's reply channel is kept under its real origin, so another frame can't take the page's.
-        if (reply != null && e.frameUrl != null) frames[Urls.origin(e.frameUrl)] = reply
-        if (e.type == "play" && e.frameUrl != null) playingOrigin = Urls.origin(e.frameUrl)
+        // Only the main frame's message sets the page's reply channel, and only a frame's own "play" makes it the one
+        // player commands go to: an ad frame (about:blank, srcdoc, sandboxed) can't take the page's or a player's.
+        if (reply != null) {
+            if (source?.isMainFrame == true) topReply = reply
+            if (replies.size < MAX_FRAMES) replies += reply
+        }
+        if (e.type == "play") {
+            val key = if (source != null) JsEvent.frameKey(source.origin, source.isMainFrame, parsed.frameUrl)
+                else e.frameUrl?.let { Urls.origin(it) }
+            // A sandboxed frame takes the commands only from another sandboxed frame (or when nothing played yet).
+            if (key != null && (!e.opaqueFrame || playingFrame.let { it == null || it.startsWith("opaque:") })) {
+                playingFrame = key
+                playingReply = reply
+            }
+        }
         if (e.type == "diag") {
             val msg = try { org.json.JSONObject(data).optString("msg") } catch (_: Exception) { "" }
             if (msg.startsWith("video error") || msg.startsWith("play() refused: NotSupported")) onPageVideoProblem?.invoke(msg)
@@ -341,23 +362,24 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
 
     /** Ask every frame to rescan (before opening the Cast list) or to pause its videos (after casting). */
     fun command(cmd: String) {
-        for (p in frames.values) try { p.postMessage(cmd) } catch (_: Exception) {}
-        if (frames.isEmpty()) web.evaluateJavascript("window.__tabcastCommand && window.__tabcastCommand(${JSONObject.quote(cmd)})", null)
+        for (p in replies) try { p.postMessage(cmd) } catch (_: Exception) {}
+        if (replies.isEmpty()) web.evaluateJavascript("window.__tabcastCommand && window.__tabcastCommand(${JSONObject.quote(cmd)})", null)
     }
 
     /** A player command (play, toggle, seek:<s>, seekby:<s>) for the frame whose video played last, else every frame. */
     fun commandPlaying(cmd: String) {
-        val p = playingOrigin?.let { frames[it] }
+        val p = playingReply
         if (p == null) command(cmd) else try { p.postMessage(cmd) } catch (_: Exception) { command(cmd) }
     }
 
     /** The playing video fills the screen inside the page (CSS, no gesture needed); [restoreInPage] undoes it. */
     fun maximizeInPage() {
         commandPlaying("maximize")
-        val top = Urls.origin(session.pageUrl)
-        val o = playingOrigin
-        if (o != null && o != top) frames[top]?.let { try { it.postMessage("maximize:$o") } catch (_: Exception) {} }
-            ?: web.evaluateJavascript("window.__tabcastCommand && window.__tabcastCommand(${JSONObject.quote("maximize:$o")})", null)
+        // An embedded player of another origin: the top page makes its iframe fill the screen (found by that origin).
+        val o = playingFrame
+        if (o != null && Urls.isHttp(o) && !o.equals(Urls.origin(session.pageUrl), ignoreCase = true))
+            topReply?.let { try { it.postMessage("maximize:$o") } catch (_: Exception) {} }
+                ?: web.evaluateJavascript("window.__tabcastCommand && window.__tabcastCommand(${JSONObject.quote("maximize:$o")})", null)
     }
 
     fun restoreInPage() = command("restore")
@@ -477,17 +499,25 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         runYt(Urls.stripFragment(url), auto = true, key = key)
     }
 
-    /** Probe the best few candidates that haven't been probed (when the Cast list opens). */
+    /** How a candidate is probed; tests replace it. Runs on an IO thread. */
+    internal var prober: (url: String, kind: Kind, headers: Map<String, String>) -> StreamInfo = { u, k, h ->
+        Prober.probe(u, k, h) { CookieManager.getInstance().getCookie(it) }
+    }
+
+    /**
+     * Probe the best few candidates that haven't been probed (when the Cast list opens), and the first file of each
+     * group of numbered files that is hidden as pieces only by its names: big ones (episodes) come back once probed.
+     */
     fun probeTop(n: Int = 6) {
         val s = session
-        for (c in s.ranked().take(n)) {
+        for (c in s.ranked().take(n) + s.numberedToProbe()) {
             if (c.info?.httpStatus != null || c.info?.error != null) continue
             if (c.ad || !probed.add(c.url)) continue
             scope.launch(Dispatchers.IO) {
                 probeSem.withPermit {
                     val hdr = c.headers.toMutableMap()
                     if (hdr.keys.none { it.equals("User-Agent", true) }) hdr["User-Agent"] = mobileUa
-                    val info: StreamInfo = Prober.probe(c.url, c.kind, hdr) { u -> CookieManager.getInstance().getCookie(u) }
+                    val info: StreamInfo = prober(c.url, c.kind, hdr)
                     s.updateInfo(c.url, info)
                     AppLog.i("probe ${c.kind}${if (info.isMaster) " master" else ""} ${info.maxHeight ?: ""} status=${info.httpStatus} ${info.error ?: ""} ${c.url.take(160)}")
                 }

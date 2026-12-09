@@ -88,9 +88,9 @@ object Classify {
         if (ext in segmentExts) return true
         val name = Urls.path(url).substringAfterLast('/').lowercase()
         if (ext == "mp4" || ext == "m4v" || ext == "webm" || ext == "m4a" || ext == "aac") {
-            // fMP4/CMAF segments and init sections that carry a .mp4 extension: short technical names only
-            // (init.mp4, video-init.mp4, seg-12.mp4, frag3.mp4, chunk-0007-v1.mp4). A name with other words in it
-            // (Documentary_part1.mp4, lecture-part-2.mp4, chunk.mp4) is a whole file.
+            // fMP4/CMAF segments and init sections that carry a .mp4 extension: init.mp4, video-init.mp4, seg-12.mp4,
+            // frag3.mp4, video_seg_12.mp4, chunk-0007-v1.mp4. A segment word without a number of its own
+            // (chunk.mp4, segment_of_the_film-3.mp4) or "part" (Documentary_part1.mp4) is a whole file's name.
             if (isSegmentName(name.substringBeforeLast('.'))) return true
             val q = url.substringAfter('?', "").lowercase()
             if (Regex("""(^|&)(st=(video|audio)|range=\d|bytestart=|byterange=)""").containsMatchIn(q)) return true
@@ -103,17 +103,14 @@ object Classify {
 
     private val initToken = Regex("""init\d*""")
     private val segToken = Regex("""(seg|segment|frag|fragment|chunk)\d*""")
-    private val wordRun = Regex("""[a-z]{3,}""")
 
     /** [base] is a lower-case file name without extension. */
     private fun isSegmentName(base: String): Boolean {
         val tokens = base.split('-', '_', '.').filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return false
-        // Beside a segment word every other token must be a number or a short code (v1, a1, f2, 720p), not a word.
-        fun technical(skip: Int) = tokens.withIndex().all { (i, t) -> i == skip || !wordRun.containsMatchIn(t) }
         for ((i, t) in tokens.withIndex()) {
             if (initToken.matches(t)) return true // init.mp4, video_init.mp4, init-v1.mp4
-            if (segToken.matches(t) && technical(i)) {
+            if (segToken.matches(t)) {
                 // seg-12, frag3, chunk-0007: the word comes with a number of its own or in the next token.
                 if (t.last().isDigit() || tokens.getOrNull(i + 1)?.firstOrNull()?.isDigit() == true) return true
             }

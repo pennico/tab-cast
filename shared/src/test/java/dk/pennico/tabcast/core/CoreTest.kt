@@ -141,6 +141,102 @@ class ClassifyTest {
         assertEquals(4, s.ranked().size)
     }
 
+    /** A course's numbered lectures: hidden until one is probed, then the whole group is listed once it is big. */
+    @Test fun numberedGroupIsDecidedByItsFirstProbe() {
+        val page = "https://course.example/unit/1"
+        val s = CatchSession(page)
+        val base = "https://cdn.example/course/"
+        for (i in 1..3) s.onJs(JsEvent("media", url = "${base}lecture0$i.mp4", via = "source", frameUrl = page, top = true))
+        s.onJs(JsEvent("media", url = "https://cdn.example/trailer/master.m3u8", via = "fetch", sniff = "hls", frameUrl = page, top = true))
+        assertEquals(1, s.ranked().size)
+        assertEquals(listOf("${base}lecture01.mp4"), s.numberedToProbe().map { it.url })
+        s.updateInfo("${base}lecture01.mp4", StreamInfo(Kind.MP4, sizeBytes = 300_000_000, httpStatus = 206))
+        assertEquals(4, s.ranked().size)
+        assertTrue(s.numberedToProbe().isEmpty())
+        // Real pieces: the first one is small, the group stays hidden and isn't probed again file by file.
+        val p = CatchSession(page)
+        for (i in 1..4) p.onJs(JsEvent("media", url = "https://cdn.example/v/abc_00$i.mp4", via = "source", frameUrl = page, top = true))
+        p.onJs(JsEvent("media", url = "https://cdn.example/hls/master.m3u8", via = "fetch", sniff = "hls", frameUrl = page, top = true))
+        p.updateInfo(p.numberedToProbe().single().url, StreamInfo(Kind.MP4, sizeBytes = 1_500_000, httpStatus = 206))
+        assertEquals(1, p.ranked().size)
+        assertTrue(p.numberedToProbe().isEmpty())
+    }
+
+    /** One item's qualities (clip_360p, clip_720p, clip_1080p) differ in a number, but they are not pieces. */
+    @Test fun qualityLadderIsNotNumberedPieces() {
+        val page = "https://site.example/clip"
+        val s = CatchSession(page)
+        for (q in listOf("360p", "720p", "1080p")) s.onJs(JsEvent("media", url = "https://cdn.example/v/clip_$q.mp4", via = "source", frameUrl = page, top = true))
+        for (q in listOf("400kb", "800kb", "1600kb")) s.onJs(JsEvent("media", url = "https://cdn.example/w/film_$q.mp4", via = "source", frameUrl = page, top = true))
+        for (q in listOf("640x360", "1280x720", "1920x1080")) s.onJs(JsEvent("media", url = "https://cdn.example/x/show_$q.mp4", via = "source", frameUrl = page, top = true))
+        s.onJs(JsEvent("media", url = "https://ads.example/promo/master.m3u8", via = "fetch", sniff = "hls", frameUrl = page, top = true))
+        assertEquals(10, s.ranked().size)
+        assertTrue(s.numberedToProbe().isEmpty())
+    }
+
+    /** fMP4 segments whose names carry a word beside the segment word are still segments, not videos. */
+    @Test fun namedSegmentsAreSegments() {
+        for (n in listOf("video_seg_12.mp4", "audio-frag-3.m4a", "stream_chunk_00005.mp4", "media_seg-7.mp4", "seg-12.mp4",
+            "frag3.mp4", "chunk-0007-v1.mp4", "video-init.mp4")) {
+            assertTrue(n, Classify.isSegmentUrl("https://cdn.example/v/$n"))
+        }
+        val s = CatchSession("https://site.example/live")
+        assertFalse(s.onRequest("https://cdn.example/v/video_seg_12.mp4", mapOf("Referer" to "https://site.example/live")))
+        assertTrue(s.ranked().isEmpty())
+    }
+
+    /** A portrait video is labelled and scored by its short side, whether the page's player or a DASH manifest says it. */
+    @Test fun portraitFromElementAndDash() {
+        val page = "https://shorts.example/v/1"
+        val s = CatchSession(page)
+        s.onJs(JsEvent("media", url = "https://cdn.example/v/short.mp4", via = "element", frameUrl = page, top = true,
+            width = 1080, height = 1920, duration = 50.0))
+        assertEquals(1080, s.get("https://cdn.example/v/short.mp4")!!.info!!.maxHeight)
+        assertTrue(s.get("https://cdn.example/v/short.mp4")!!.describe().contains("1080p"))
+        // The playing element of an MSE player credits the manifest with the short side too.
+        s.onJs(JsEvent("media", url = "https://cdn.example/v/short.mpd", via = "fetch", sniff = "dash", frameUrl = page, top = true))
+        s.onJs(JsEvent("play", url = "blob:https://shorts.example/1", frameUrl = page, top = true, width = 1080, height = 1920, duration = 50.0))
+        assertEquals(1080, s.get("https://cdn.example/v/short.mpd")!!.info!!.maxHeight)
+        // An element that only knows its height keeps it.
+        assertEquals(720, JsEvent("play", height = 720).shortSide)
+        val mpd = """<MPD type="static"><Period><AdaptationSet mimeType="video/mp4" maxWidth="1080" maxHeight="1920">
+            <Representation id="1" width="720" height="1280"/><Representation id="2" height="1920" width="1080"/></AdaptationSet></Period></MPD>"""
+        assertEquals(1080, Manifests.parseDash(mpd).maxHeight)
+        val landscape = """<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
+            <Representation id="1" bandwidth="5000000" width="1920" height="1080"/></AdaptationSet></Period></MPD>"""
+        assertEquals(1080, Manifests.parseDash(landscape).maxHeight)
+    }
+
+    /** Frames get reply-channel keys no other frame can take. */
+    @Test fun frameKeys() {
+        assertEquals(JsEvent.TOP_FRAME, JsEvent.frameKey("https://site.example", true, "https://site.example/watch"))
+        assertEquals("https://site.example", JsEvent.frameKey("https://site.example/", false, "https://site.example/embed/2"))
+        assertEquals("https://player.example", JsEvent.frameKey("https://Player.example", false, "https://player.example/e/1"))
+        assertEquals("inherit:https://site.example", JsEvent.frameKey("https://site.example", false, "about:srcdoc"))
+        assertEquals("inherit:https://site.example", JsEvent.frameKey("https://site.example", false, "about:blank"))
+        assertEquals("inherit:https://evil.example", JsEvent.frameKey("https://evil.example", false, "https://player.example/e/1"))
+        assertEquals("opaque:https://player.example/e/1", JsEvent.frameKey("null", false, "https://player.example/e/1"))
+    }
+
+    /** A sandboxed frame's "play" is listed but doesn't make its video the page's playing one. */
+    @Test fun sandboxedPlayIsNotThePlayingVideo() {
+        val page = "https://site.example/watch"
+        val s = CatchSession(page)
+        s.onJs(JsEvent("media", url = "https://cdn.example/film/master.m3u8", via = "xhr", sniff = "hls", frameUrl = "https://player.example/e/1"))
+        val e = JsEvent.parse("""{"t":"play","url":"https://promo.example/promo.mp4","dur":600,"w":1280,"h":720,"frame":"https://player.example/e/1"}""")!!
+            .fromSource("null", false, page)
+        assertTrue(e.opaqueFrame)
+        assertEquals("https://player.example/e/1", e.frameUrl)
+        s.onJs(e)
+        assertFalse(s.get("https://promo.example/promo.mp4")!!.fromPlaying)
+        assertFalse(s.playingSeen)
+        assertEquals("https://cdn.example/film/master.m3u8", s.ranked().first().url)
+        // Sandboxed MSE play: the manifests aren't credited either.
+        s.onJs(JsEvent("play", url = "blob:null/1", frameUrl = "https://player.example/e/1", opaqueFrame = true))
+        assertFalse(s.get("https://cdn.example/film/master.m3u8")!!.fromPlaying)
+        assertFalse(JsEvent("play", frameUrl = page).fromSource("https://site.example", true, page).opaqueFrame)
+    }
+
     @Test fun sniff() {
         assertEquals(Kind.HLS, Classify.sniff("#EXTM3U\n#EXT-X-VERSION:3".toByteArray()))
         assertEquals(Kind.DASH, Classify.sniff("<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash\">".toByteArray()))

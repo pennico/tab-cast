@@ -96,11 +96,15 @@ object Manifests {
         val live = Regex("""\btype\s*=\s*"dynamic"""").containsMatchIn(mpdTag)
         val dur = Regex("""mediaPresentationDuration\s*=\s*"([^"]+)"""").find(mpdTag)?.groupValues?.get(1)?.let { isoDuration(it) }
         var maxH: Int? = null
-        Regex("""<Representation\b[^>]*?\bheight\s*=\s*"(\d+)"""").findAll(text).forEach {
-            val h = it.groupValues[1].toInt(); maxH = maxOf(maxH ?: 0, h)
+        // The label and score use the short side: a portrait 1080x1920 representation is "1080p", not "1920p".
+        fun attr(tag: String, name: String) =
+            Regex("""\b$name\s*=\s*"(\d+)"""").find(tag)?.groupValues?.get(1)?.toIntOrNull()
+        fun side(h: Int?, w: Int?) = if (h != null && w != null && w > 0) minOf(h, w) else h
+        Regex("""<Representation\b[^>]*>""").findAll(text).forEach { m ->
+            side(attr(m.value, "height"), attr(m.value, "width"))?.let { maxH = maxOf(maxH ?: 0, it) }
         }
-        Regex("""<AdaptationSet\b[^>]*?\bmaxHeight\s*=\s*"(\d+)"""").findAll(text).forEach {
-            val h = it.groupValues[1].toInt(); maxH = maxOf(maxH ?: 0, h)
+        Regex("""<AdaptationSet\b[^>]*>""").findAll(text).forEach { m ->
+            side(attr(m.value, "maxHeight"), attr(m.value, "maxWidth"))?.let { maxH = maxOf(maxH ?: 0, it) }
         }
         val reps = Regex("""<Representation\b""").findAll(text).count()
         val drm = text.contains("<ContentProtection") || text.contains(":ContentProtection")
