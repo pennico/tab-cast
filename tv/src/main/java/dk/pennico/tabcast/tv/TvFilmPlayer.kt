@@ -160,6 +160,7 @@ class TvFilmPlayer(
         gen++
         starting = null
         startingName = null
+        clearNoRoom()
         val f = film ?: return
         if (save) savePosition()
         film = null
@@ -177,6 +178,7 @@ class TvFilmPlayer(
     private fun ended() {
         val f = film ?: return
         film = null
+        clearNoRoom()
         player.release()
         bg.post { films.finished(f) }
         host.showIdle()
@@ -263,10 +265,7 @@ class TvFilmPlayer(
             host.note(why)
             return
         }
-        if (noRoomShown != null) {
-            if (host.error == noRoomShown) { host.error = null; host.changed() }
-            noRoomShown = null
-        }
+        if (clearNoRoom()) host.changed()
         val waiting = st.waiting && player.buffering
         if (waiting) {
             if (!waitingShown) AppLog.i("film: waiting for the tablet at ${fmt(player.position)} (${f.cache.stats().lastError})")
@@ -277,6 +276,18 @@ class TvFilmPlayer(
             AppLog.i("film: the tablet answers again; playing on")
             host.note("Playing on")
         }
+    }
+
+    /**
+     * The film's "only N MB free" text goes with the film (or once there is room): it asks for something that no
+     * longer applies. Another error shown since stays. True when the STATUS error changed (the caller sends it).
+     */
+    private fun clearNoRoom(): Boolean {
+        val shown = noRoomShown ?: return false
+        noRoomShown = null
+        if (host.error != shown) return false
+        host.error = null
+        return true
     }
 
     /** STATUS of the film: how much of it the TV holds, whether it waits for the tablet, tracks. */

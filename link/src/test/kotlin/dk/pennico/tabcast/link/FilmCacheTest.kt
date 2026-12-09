@@ -16,6 +16,8 @@ import java.nio.file.Files
 import java.util.Random
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -157,7 +159,15 @@ class FilmCacheTest {
         val budget = 2_000_000L
         val c = cache(serve(data), data.size.toLong(), budget = budget, chunk = 128 shl 10, keepBehind = 256L shl 10)
         val maxSeen = AtomicLong()
-        val watch = Thread { while (!Thread.currentThread().isInterrupted) { maxSeen.accumulateAndGet(c.stats().cached, ::maxOf); try { Thread.sleep(5) } catch (_: InterruptedException) { break } } }
+        val noRoom = AtomicBoolean(false)
+        val watch = Thread {
+            while (!Thread.currentThread().isInterrupted) {
+                val st = c.stats()
+                maxSeen.accumulateAndGet(st.cached, ::maxOf)
+                if (st.noRoom) noRoom.set(true)
+                try { Thread.sleep(5) } catch (_: InterruptedException) { break }
+            }
+        }
         watch.start()
         // The player reads the container's tail first (an index), then plays from the start to the end.
         assertArrayEquals(data.copyOfRange(data.size - 4000, data.size), c.readFully(data.size - 4000L, 4000))
@@ -169,6 +179,7 @@ class FilmCacheTest {
         }
         watch.interrupt(); watch.join()
         assertTrue("cache stayed within its budget (max ${maxSeen.get()})", maxSeen.get() <= budget)
+        assertFalse("a full cache that evicts is not a too-full disk", noRoom.get() || c.stats().noRoom)
         assertFalse(c.stats().complete)
         // Short rewind: still here.
         assertArrayEquals(data.copyOfRange(data.size - 200_000, data.size - 100_000), c.readFully(data.size - 200_000L, 100_000))
@@ -239,34 +250,118 @@ class FilmCacheTest {
         assertEquals(0L, FilmCache.capPauseMs(1_000_000L, rate, 400_000_000L - 1_500_000))
     }
 
+    /**
+     * A seek far ahead is fetched before what lies between: the downloader is held in its first cap pause (on the
+     * cache's own clock) until the player has jumped, so the order of the requests is all that is checked.
+     */
     @Test fun jumpAheadFetchesThereFirst() {
         val data = film(4_000_000)
         val chunk = 128 shl 10
         val opened = CopyOnWriteArrayList<Long>()
-        val c = cache(serve(data), data.size.toLong(), chunk = chunk, rate = 8_000_000, // about 4 s for all of it
-            open = { u, from -> opened += from; FilmCache.httpFrom(u, from) })
+        val jumped = CountDownLatch(1)
+        val clock = AtomicLong()
+        val c = cache("http://tablet/", data.size.toLong(), chunk = chunk, rate = 8_000_000,
+            open = { _, from -> opened += from; java.io.ByteArrayInputStream(data, from.toInt(), data.size - from.toInt()) },
+            setup = { fc ->
+                fc.nanoTime = { clock.get() }
+                fc.sleepMs = { ms -> jumped.await(10, TimeUnit.SECONDS); clock.addAndGet(ms * 1_000_000) }
+            })
         assertArrayEquals(data.copyOfRange(0, 1000), c.readFully(0, 1000))
-        // A seek to 75 %: a request starts there, and the cache holds far less than the 3 MB before it.
-        assertArrayEquals(data.copyOfRange(3_000_000, 3_010_000), c.readFully(3_000_000, 10_000))
-        assertTrue("requests from $opened", opened.any { it / chunk == 3_000_000L / chunk })
-        val s = c.stats()
-        assertTrue("downloaded ${s.downloaded}", s.downloaded < 2_000_000)
-        assertFalse(s.complete)
+        // A seek to 75 %: the player waits there before the downloader goes on.
+        val seek = AtomicReference<ByteArray>()
+        val reader = Thread { seek.set(c.readFully(3_000_000, 10_000)) }
+        reader.start()
+        waitFor { c.stats().head == 3_000_000L }
+        jumped.countDown()
+        reader.join(10_000)
+        assertArrayEquals(data.copyOfRange(3_000_000, 3_010_000), seek.get())
+        val seekChunk = 3_000_000L / chunk
+        val firstThere = opened.indexOfFirst { it / chunk == seekChunk }
+        assertTrue("requests from $opened", firstThere > 0)
+        assertTrue("nothing between the start and the seek is fetched before it: $opened",
+            opened.take(firstThere).none { it / chunk in 1 until seekChunk })
+    }
+
+    /**
+     * A lower download limit while a request is open (the tablet sent the film again) counts from then on: no pause
+     * for the bytes that went through at the old rate, and no pause longer than a second.
+     */
+    @Test fun aLowerRateMidRequestDoesNotPauseForTheBacklog() {
+        val data = film(2_000_000)
+        val clock = AtomicLong()
+        val pauses = CopyOnWriteArrayList<Long>()
+        val atChange = AtomicLong(-1)
+        val pausesBefore = AtomicLong()
+        val c = cache("http://tablet/", data.size.toLong(), rate = 16_000_000,
+            open = { _, from -> java.io.ByteArrayInputStream(data, from.toInt(), data.size - from.toInt()) },
+            setup = { fc ->
+                fc.nanoTime = { clock.get() }
+                fc.sleepMs = { ms ->
+                    pauses += ms
+                    clock.addAndGet(ms * 1_000_000)
+                    // Half a second in (1 MB at 16 Mbit/s), the limit drops to 1 Mbit/s.
+                    if (atChange.get() < 0 && clock.get() >= 500_000_000L) {
+                        pausesBefore.set(pauses.sum())
+                        atChange.set(fc.stats().downloaded)
+                        fc.rateBitsPerSec = 1_000_000
+                    }
+                }
+            })
+        waitFor { c.stats().complete }
+        assertTrue("the rate changed mid-film", atChange.get() in 1 until data.size)
+        assertTrue("longest pause ${pauses.max()} ms", pauses.max() <= FilmCache.MAX_PAUSE_MS)
+        val after = pauses.sum() - pausesBefore.get()
+        val due = (data.size - atChange.get()) * 8 * 1000 / 1_000_000
+        assertTrue("paused $after ms after the change for ${data.size - atChange.get()} bytes (due $due ms)", after in due - 100..due + 10)
+        assertArrayEquals(data, c.readFully(0, data.size))
+    }
+
+    /** A seek while the cap pauses is served after at most a second of pause, not after the whole pause. */
+    @Test fun aSeekDuringALongCapPauseIsServedSoon() {
+        val data = film(4_000_000)
+        val chunk = 128 shl 10
+        val clock = AtomicLong()
+        val opened = CopyOnWriteArrayList<Pair<Long, Long>>() // (from, cache clock in ms)
+        val first = AtomicBoolean(true)
+        val c = cache("http://tablet/", data.size.toLong(), chunk = chunk, rate = 100_000, // 64 kB: about 5 s of pause
+            open = { _, from ->
+                opened += from to clock.get() / 1_000_000
+                java.io.ByteArrayInputStream(data, from.toInt(), data.size - from.toInt())
+            },
+            setup = { fc ->
+                fc.nanoTime = { clock.get() }
+                fc.sleepMs = { ms ->
+                    if (first.getAndSet(false)) {
+                        // The player jumps to 75 % while the first pause runs.
+                        Thread { runCatching { fc.readFully(3_000_000, 1000) } }.start()
+                        val end = System.currentTimeMillis() + 10_000
+                        while (fc.stats().head != 3_000_000L && System.currentTimeMillis() < end) Thread.sleep(5)
+                    }
+                    clock.addAndGet(ms * 1_000_000)
+                }
+            })
+        val seekChunk = 3_000_000L / chunk
+        waitFor { opened.any { it.first / chunk == seekChunk } }
+        val at = opened.first { it.first / chunk == seekChunk }.second
+        assertTrue("the seek's request after $at ms of pause: $opened", at <= FilmCache.MAX_PAUSE_MS)
+        assertArrayEquals(data.copyOfRange(3_000_000, 3_001_000), c.readFully(3_000_000, 1000))
     }
 
     @Test fun budgetMath() {
         val mb = 1L shl 20
-        // A quarter of what the film may use stays free, at least 256 MB, at most 1 GB.
+        // A quarter of what the film may use stays free, at least 256 MB (on a big disk too).
         assertEquals(3L shl 30, FilmCache.budgetFor(1L shl 30, 3L shl 30))
         assertEquals(3L shl 30, FilmCache.budgetFor(0, 4L shl 30))
-        assertEquals((99L shl 30), FilmCache.budgetFor(0, 100L shl 30))
+        assertEquals((75L shl 30), FilmCache.budgetFor(0, 100L shl 30))
+        assertEquals((15L shl 30), FilmCache.budgetFor(0, 20L shl 30))
+        assertEquals((15L shl 30), FilmCache.budgetFor(5L shl 30, 15L shl 30))
         assertEquals(1536 * mb, FilmCache.budgetFor(0, 2L shl 30))
         assertEquals(256 * mb, FilmCache.budgetFor(0, 512 * mb))
         assertEquals(644 * mb, FilmCache.budgetFor(0, 900 * mb))
         assertEquals(644 * mb, FilmCache.budgetFor(300 * mb, 600 * mb))
         assertEquals(0L, FilmCache.budgetFor(0, 100 * mb))
         assertEquals(256 * mb, FilmCache.marginFor(0))
-        assertEquals(1L shl 30, FilmCache.marginFor(1L shl 40))
+        assertEquals(256L shl 30, FilmCache.marginFor(1L shl 40))
     }
 
     /** 900 MB free and nothing of the film here yet: it starts (the old fixed 1 GB margin left it no room at all). */

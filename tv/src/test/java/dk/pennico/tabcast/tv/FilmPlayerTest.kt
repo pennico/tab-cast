@@ -143,6 +143,24 @@ class FilmPlayerTest {
         }
     }
 
+    /** Closing the film while the TV says its disk is too full takes the text away (the tablet no longer shows it). */
+    @Test fun theTooFullDiskTextGoesWithTheFilm() {
+        TvFilms.freeForTests = 100L shl 20
+        try {
+            val tv = pairedTv()
+            val server = FileServer()
+            castFilm(tv, server, textFilm(), "Closed full disk.mkv", tracks = 0)
+            val why = TvFilmPlayer.noRoomText(100L shl 20)
+            assertTrue("the tablet is told: ${tv.last(Wire.Status.ERROR)}", pump { tv.last(Wire.Status.ERROR) == why })
+            tv.p.sendKv(Wire.CMD, "c" to Wire.Cmd.CLOSE)
+            assertTrue("idle", pump { tv.last(Wire.Status.MODE) == "idle" })
+            assertTrue("gone once the film is closed: ${tv.last(Wire.Status.ERROR)}", pump { tv.last(Wire.Status.ERROR) == null })
+            done(tv, server)
+        } finally {
+            TvFilms.freeForTests = null
+        }
+    }
+
     private fun android.view.View.texts(): List<String> = when {
         visibility != android.view.View.VISIBLE -> emptyList()
         this is android.widget.TextView -> listOf(text.toString())

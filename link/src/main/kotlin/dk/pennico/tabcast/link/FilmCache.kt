@@ -288,7 +288,10 @@ class FilmCache(
         val input = open(url, start)
         var raf = RandomAccessFile(file(cur), "rw").apply { seek(filled[cur]) }
         val buf = ByteArray(64 shl 10)
-        val t0 = nanoTime()
+        // The cap's average runs from the request's start, at the rate it started with; a new rate (the tablet sent the
+        // film again with another download limit) starts it over, so an old backlog never becomes one long pause.
+        var rate = rateBitsPerSec
+        var t0 = nanoTime()
         var sent = 0L
         var sinceCheck = 0L
         try {
@@ -299,9 +302,10 @@ class FilmCache(
                 raf.write(buf, 0, n)
                 lock.withLock { filled[cur] += n; cached += n; changed.signalAll() }
                 downloaded += n
+                if (rateBitsPerSec != rate) { rate = rateBitsPerSec; t0 = nanoTime(); sent = 0 }
                 sent += n
                 sinceCheck += n
-                throttle(t0, sent)
+                if (!throttle(t0, sent, rate, cur)) return
                 if (filled[cur] == chunkLen(cur)) {
                     raf.close()
                     val next = cur + 1
@@ -321,10 +325,25 @@ class FilmCache(
         }
     }
 
-    /** Keeps the average since [t0] at or under [rateBitsPerSec] (a home router hung under full load). */
-    private fun throttle(t0: Long, bytes: Long) {
-        val ms = capPauseMs(bytes, rateBitsPerSec, nanoTime() - t0)
-        if (ms > 0) sleepMs(ms)
+    /**
+     * Keeps the average since [t0] at or under [rate] (a home router hung under full load), pausing at most
+     * [MAX_PAUSE_MS] at a time. Between pauses it looks whether the player now wants other bytes (a seek, the chunk it
+     * waits for) or the rate changed: false when the plan moved away from this request (the caller ends it).
+     */
+    private fun throttle(t0: Long, bytes: Long, rate: Long, cur: Int): Boolean {
+        var ms = capPauseMs(bytes, rate, nanoTime() - t0)
+        while (ms > 0 && !closed) {
+            sleepMs(minOf(ms, MAX_PAUSE_MS))
+            if (rateBitsPerSec != rate) return true
+            ms = capPauseMs(bytes, rate, nanoTime() - t0)
+            if (ms > 0 && !stillWanted(cur)) return false
+        }
+        return true
+    }
+
+    /** This request's next bytes are still what [planNext] wants: the rest of chunk [cur], or the next one. */
+    private fun stillWanted(cur: Int): Boolean = lock.withLock {
+        planNext() == if (filled[cur] < chunkLen(cur)) cur else cur + 1
     }
 
     companion object {
@@ -353,8 +372,11 @@ class FilmCache(
             return if (aheadNs > 2e6) (aheadNs / 1e6).toLong() else 0
         }
 
-        /** What is kept free on the TV's disk: a quarter of what the film may use, at least 256 MB, at most 1 GB. */
-        fun marginFor(total: Long): Long = (total / 4).coerceIn(256L shl 20, 1L shl 30)
+        /**
+         * What is kept free on the TV's disk: a quarter of what the film may use (what it holds + the free space), at
+         * least 256 MB, so other apps and Android's own updates keep room on a big disk too.
+         */
+        fun marginFor(total: Long): Long = maxOf(256L shl 20, total / 4)
 
         /**
          * What [FilmCache] may use on a disk with [usable] bytes free while it already holds [cached]: keep [margin]
@@ -362,6 +384,9 @@ class FilmCache(
          */
         fun budgetFor(cached: Long, usable: Long, margin: Long = marginFor(cached + usable)): Long =
             (cached + usable - margin).coerceAtLeast(0)
+
+        /** The longest one pause of the download cap; the downloader looks at its plan between pauses. */
+        internal const val MAX_PAUSE_MS = 1000L
 
         /** Below this a film doesn't start well: the TV says its disk is too full. */
         const val MIN_BUDGET: Long = 64L shl 20
