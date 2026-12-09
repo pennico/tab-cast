@@ -176,6 +176,17 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
     }
 
     /**
+     * The audio renderer failed on a sound track the viewer chose (an override): the TV can no longer play it, e.g.
+     * the sound system that passed DTS through was switched off. Dropping the choice lets the player take a track it
+     * can play. Without an override the player already chose the best it can play, so the error stays an error.
+     */
+    private fun soundFault(p: ExoPlayer, e: PlaybackException): Boolean {
+        val x = e as? ExoPlaybackException ?: return false
+        return x.type == ExoPlaybackException.TYPE_RENDERER && MimeTypes.isAudio(x.rendererFormat?.sampleMimeType) &&
+            p.trackSelectionParameters.overrides.keys.any { it.type == C.TRACK_TYPE_AUDIO }
+    }
+
+    /**
      * 0.5.4: the error came from the subtitles: the text renderer failed (Media3 throws "Legacy decoding is
      * disabled" for VobSub), or a runtime check failed while a subtitle track was forced. Turning subtitles off fixes it.
      */
@@ -218,6 +229,12 @@ class TvPlayer(private val ctx: Context, private val view: PlayerView, private v
                     AppLog.i("TV player: the subtitle track can't be shown here; subtitles off, playing on")
                     p.prepare(); p.playWhenReady = true
                     onSubtitlesFailed()
+                    return
+                }
+                if (player === p && soundFault(p, error)) {
+                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
+                    AppLog.i("TV player: the chosen sound track can't be played here; back to the default one, playing on")
+                    p.prepare(); p.playWhenReady = true
                     return
                 }
                 onError("${error.errorCodeName}${error.cause?.message?.let { ": $it" } ?: ""}".take(200))
