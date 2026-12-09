@@ -2,6 +2,7 @@
 package dk.pennico.tabcast
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import java.io.File
 import java.io.OutputStream
@@ -37,28 +38,34 @@ object AppLog {
 
     /**
      * Keep full web addresses (query strings and fragments) in the log. Off by default; the apps persist it. Turning
-     * it off also removes them from the lines already in the ring.
+     * it off also removes them from the lines already in the ring, and from the log file and the moved-aside one
+     * (the writer rewrites them after the lines queued so far).
      */
     @Volatile var detailed = false
         set(v) {
+            val was = field
             field = v
             if (!v) synchronized(this) {
                 val lines = ring.map { redact(it) }
                 ring.clear(); ring.addAll(lines)
+                // Inside the lock: a line logged while the log was detailed is queued before this.
+                if (was) writer?.redactFiles()
             }
         }
 
     fun init(ctx: Context, name: String = "tabcast", tag: String = "TabCast") {
         TAG = tag
         start(File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "$name.log"))
-        installCrashHandler()
+        // Unit tests run the app in one JVM for many test classes: no JVM-wide handler chained for each of them.
+        if (Build.FINGERPRINT != "robolectric") installCrashHandler()
     }
 
     private var crashHandlerInstalled = false
 
     /**
      * Logs an uncaught exception (`CRASH on <thread>: <stack>`) and waits briefly for the file to have it and the lines
-     * before it, then hands the exception on to the handler that was there before (which closes the app).
+     * before it, then hands the exception on to the handler that was there before (which closes the app); without one
+     * it prints the exception to stderr as the JVM would.
      */
     @Synchronized
     internal fun installCrashHandler() {
@@ -67,12 +74,50 @@ object AppLog {
         Thread.setDefaultUncaughtExceptionHandler(crashHandler(Thread.getDefaultUncaughtExceptionHandler()))
     }
 
-    internal fun crashHandler(prev: Thread.UncaughtExceptionHandler?) = Thread.UncaughtExceptionHandler { t, e ->
+    internal fun crashHandler(
+        prev: Thread.UncaughtExceptionHandler?,
+        flushFile: (Long) -> Boolean = ::flush,
+    ) = Thread.UncaughtExceptionHandler { t, e ->
+        // Each step on its own: when the stack can't be written (out of memory), the lines before still reach the file.
         try {
-            i("CRASH on ${t.name}: " + e.stackTraceToString().take(4000))
-            flush(500)
+            i("CRASH on ${t.name}: " + crashText(e))
+        } catch (_: Throwable) {
+            try { i("CRASH on ${t.name}: ${e.javaClass.name}") } catch (_: Throwable) {}
+        }
+        try { flushFile(500) } catch (_: Throwable) {}
+        if (prev != null) prev.uncaughtException(t, e)
+        else try {
+            System.err.print("Exception in thread \"${t.name}\" ")
+            e.printStackTrace()
         } catch (_: Throwable) {}
-        prev?.uncaughtException(t, e)
+    }
+
+    /**
+     * [e]'s stack trace, at most about [max] characters. A longer one keeps every exception of the cause chain (its
+     * class, message and first [frames] frames), so the cause at the end is never cut off for the wrapper's frames.
+     */
+    internal fun crashText(e: Throwable, max: Int = 4000, frames: Int = 15): String {
+        val full = e.stackTraceToString()
+        if (full.length <= max) return full
+        val chain = ArrayList<Throwable>()
+        val seen = java.util.IdentityHashMap<Throwable, Unit>()
+        var c: Throwable? = e
+        while (c != null && seen.put(c, Unit) == null && chain.size < 1000) { chain.add(c); c = c.cause }
+        val b = StringBuilder()
+        for ((n, x) in chain.withIndex()) {
+            if (chain.size > 20 && n in 10 until chain.size - 10) {
+                if (n == 10) b.append("... ").append(chain.size - 20).append(" causes left out\n")
+                continue
+            }
+            if (n > 0) b.append("Caused by: ")
+            b.append(x.toString().take(500)).append('\n')
+            val st = x.stackTrace
+            for (f in st.take(frames)) b.append("\tat ").append(f).append('\n')
+            if (st.size > frames) b.append("\t... ").append(st.size - frames).append(" more\n")
+        }
+        val s = b.toString().trimEnd()
+        // Still too long (a very deep chain): the outer start and the root cause at the end.
+        return if (s.length <= max) s else s.take(max / 2) + "\n…\n" + s.takeLast(max / 2)
     }
 
     /** Logs to [file] from now on (also tests). */
@@ -183,6 +228,7 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
     private var sinceFlush = 0 // the writer thread's
 
     private object Clear
+    private object Redact
     private object Stop
     private class Flush { val done = CountDownLatch(1) }
 
@@ -195,6 +241,12 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
     }
 
     fun clear() { if (!queue.offer(Clear)) queue.offer(Clear, 1, TimeUnit.SECONDS) }
+
+    /**
+     * Rewrites the file and the moved-aside one without the query strings and fragments of web addresses
+     * ([AppLog.redact]), after the lines queued so far.
+     */
+    fun redactFiles() { if (!queue.offer(Redact)) queue.offer(Redact, 1, TimeUnit.SECONDS) }
 
     fun flush(timeoutMs: Long): Boolean {
         val f = Flush()
@@ -246,7 +298,33 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
                 oldFile().delete()
                 size = 0
             }
+            Redact -> {
+                close(flushOnly = false)
+                redactFile(oldFile())
+                redactFile(file)
+                size = file.length()
+            }
             is Flush -> { noteGap(); close(flushOnly = true); item.done.countDown() }
+        }
+    }
+
+    /** Rewrites [f] line by line through [AppLog.redact] (a new file, then renamed); deletes it when that fails. */
+    private fun redactFile(f: File) {
+        if (!f.exists()) return
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        try {
+            f.bufferedReader(Charsets.UTF_8).use { r ->
+                tmp.bufferedWriter(Charsets.UTF_8).use { w ->
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        w.write(AppLog.redact(line)); w.write("\n")
+                    }
+                }
+            }
+            if (!tmp.renameTo(f)) throw java.io.IOException("rename failed")
+        } catch (_: Exception) {
+            tmp.delete()
+            f.delete() // full addresses must not stay
         }
     }
 

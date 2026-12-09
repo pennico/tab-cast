@@ -129,7 +129,7 @@ class AppLogTest {
         AppLog.clear()
         AppLog.i("before the crash")
         var handedOn: Throwable? = null
-        val handler = AppLog.crashHandler { _, e -> handedOn = e }
+        val handler = AppLog.crashHandler({ _, e -> handedOn = e })
         val boom = IllegalStateException("broke at https://cdn.example.com/v.m3u8?token=secret5")
         handler.uncaughtException(Thread("player"), boom)
         assertTrue(handedOn === boom)
@@ -140,6 +140,126 @@ class AppLogTest {
             "https://cdn.example.com/v.m3u8?…"))
         assertTrue(lines.toString(), lines.any { it.contains("at dk.pennico.tabcast.AppLogTest") })
         assertFalse(lines.toString(), lines.any { it.contains("secret") })
+    }
+
+    /** An exception whose stack can't be turned into text (as when the heap is full). */
+    private class UnprintableError : RuntimeException("no room") {
+        override fun printStackTrace(s: java.io.PrintWriter) = throw OutOfMemoryError("no room for the stack")
+        override fun printStackTrace(s: java.io.PrintStream) = throw OutOfMemoryError("no room for the stack")
+        override fun getStackTrace(): Array<StackTraceElement> = throw OutOfMemoryError("no room for the stack")
+    }
+
+    @Test fun aCrashWhoseStackCannotBeWrittenStillPutsTheLinesBeforeItInTheFile() {
+        val f = File(tmp.root, "oom.log")
+        AppLog.start(f)
+        AppLog.clear()
+        AppLog.i("before the crash")
+        var flushes = 0
+        var handedOn: Throwable? = null
+        val handler = AppLog.crashHandler({ _, e -> handedOn = e }) { ms -> flushes++; AppLog.flush(ms) }
+        val boom = UnprintableError()
+        handler.uncaughtException(Thread("player"), boom)
+        assertTrue(handedOn === boom)
+        assertEquals("the handler waits for the file once", 1, flushes)
+        val lines = f.readLines()
+        assertTrue(lines.toString(), lines.size >= 2)
+        assertTrue(lines.toString(), lines[0].endsWith("  before the crash"))
+        assertTrue(lines.toString(), lines[1].endsWith("  CRASH on player: " + UnprintableError::class.java.name))
+    }
+
+    /** A wrapper with [n] frames of its own around [cause]. */
+    private fun wrapper(n: Int, cause: Throwable) = RuntimeException("Unable to start activity", cause).apply {
+        stackTrace = Array(n) { StackTraceElement("android.os.Looper", "loopOnce$it", "Looper.java", 100 + it) }
+    }
+
+    @Test fun aLongCrashKeepsTheCauseAtTheEnd() {
+        val npe = NullPointerException("the real bug").apply {
+            stackTrace = arrayOf(StackTraceElement("dk.pennico.tabcast.tv.Player", "start", "Player.kt", 42)) +
+                Array(80) { StackTraceElement("kotlinx.coroutines.Dispatch", "run$it", "Dispatch.kt", it) }
+        }
+        val crash = wrapper(200, wrapper(150, npe))
+        assertTrue(crash.stackTraceToString().length > 8_000)
+        val text = AppLog.crashText(crash)
+        assertTrue(text.length.toString(), text.length <= 4_000)
+        assertTrue(text, text.startsWith("java.lang.RuntimeException: Unable to start activity"))
+        assertTrue(text, text.contains("Caused by: java.lang.NullPointerException: the real bug\n" +
+            "\tat dk.pennico.tabcast.tv.Player.start(Player.kt:42)"))
+
+        // Through the handler into the file.
+        val f = File(tmp.root, "long.log")
+        AppLog.start(f)
+        AppLog.clear()
+        AppLog.crashHandler({ _, _ -> }).uncaughtException(Thread("main"), crash)
+        assertTrue(f.readText(), f.readText().contains("Caused by: java.lang.NullPointerException: the real bug"))
+    }
+
+    @Test fun aShortCrashKeepsItsWholeStack() {
+        val frame = StackTraceElement("dk.pennico.tabcast.tv.Player", "start", "Player.kt", 42)
+        val e = IllegalStateException("short", NullPointerException("inner").apply { stackTrace = arrayOf(frame) })
+            .apply { stackTrace = arrayOf(frame, frame) }
+        assertEquals(e.stackTraceToString(), AppLog.crashText(e))
+    }
+
+    @Test fun aVeryDeepCauseChainStillEndsWithTheRootCause() {
+        var t: Throwable = NullPointerException("the root")
+        repeat(60) { t = wrapper(20, t) }
+        val text = AppLog.crashText(t)
+        assertTrue(text.length.toString(), text.length <= 4_010)
+        assertTrue(text, text.startsWith("java.lang.RuntimeException: Unable to start activity"))
+        assertTrue(text, text.contains("Caused by: java.lang.NullPointerException: the root"))
+    }
+
+    @Test fun withoutAnEarlierHandlerTheCrashIsPrintedToStderr() {
+        val err = java.io.ByteArrayOutputStream()
+        val saved = System.err
+        System.setErr(java.io.PrintStream(err, true))
+        try {
+            AppLog.crashHandler(null) { true }.uncaughtException(Thread("worker"), IllegalStateException("lost thread"))
+        } finally {
+            System.setErr(saved)
+        }
+        val printed = err.toString()
+        assertTrue(printed, printed.startsWith("Exception in thread \"worker\" java.lang.IllegalStateException: lost thread"))
+        assertTrue(printed, printed.contains("at dk.pennico.tabcast.AppLogTest"))
+    }
+
+    @Test fun turningTheDetailedLogOffRewritesBothFilesWithoutFullAddresses() {
+        val f = File(tmp.root, "p.log")
+        val w = LogWriter(f, 1_000)
+        repeat(12) { w.add("cast https://cdn.example.com/v$it.m3u8?token=secret$it&sig=x".padEnd(99, '.')) }
+        w.drain()
+        val old = File(tmp.root, "p.old.log")
+        assertTrue(old.readText().contains("token=secret"))
+        val before = old.readLines().size to f.readLines().size
+        w.add("queued https://cdn.example.com/late.m3u8?token=secretLate")
+        w.redactFiles()
+        w.add("after")
+        w.drain()
+        val all = old.readText() + f.readText()
+        assertFalse(all, all.contains("secret"))
+        assertEquals(before.first, old.readLines().size)
+        assertEquals(listOf("cast https://cdn.example.com/v0.m3u8?…"), old.readLines().take(1).map { it.trimEnd('.') })
+        assertEquals("queued https://cdn.example.com/late.m3u8?…", f.readLines()[before.second])
+        assertEquals("after", f.readLines().last())
+        assertFalse(File(tmp.root, "p.log.tmp").exists())
+    }
+
+    @Test fun turningTheDetailedLogOffReachesTheAppLogFile() {
+        val f = File(tmp.root, "q.log")
+        AppLog.start(f)
+        AppLog.clear()
+        AppLog.detailed = true
+        AppLog.i("cast to https://cdn.example.com/v.m3u8?token=secret6")
+        assertTrue(AppLog.flush(5_000))
+        assertTrue(f.readText().contains("secret6"))
+        AppLog.detailed = false
+        AppLog.i("next")
+        assertTrue(AppLog.flush(5_000))
+        val lines = f.readLines()
+        assertFalse(lines.toString(), lines.any { it.contains("secret") })
+        assertEquals(2, lines.size)
+        assertTrue(lines[0], lines[0].endsWith("  cast to https://cdn.example.com/v.m3u8?…"))
+        assertTrue(lines[1], lines[1].endsWith("  next"))
     }
 
     @Test fun clearAlsoDeletesTheMovedAsideFile() {
