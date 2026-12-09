@@ -106,7 +106,8 @@ Undo: the same lines with `default` instead of `allow`.
      proxy: only random per-cast session paths are served, and a session fetches only its own cast (the stream, the
      page, the hosts the cast's own playlists name, and same-site redirects of those). Anything else gets 403 before
      any request, and so do addresses on the local network unless the stream itself is on it. The browser's cookies
-     go only to the cast's own hosts. A session ends after 2 h without requests (`RelaySessionTest`).
+     go only to the cast's own hosts, and so do the page's Authorization and token headers. A session ends after 2 h
+     without requests (`RelaySessionTest`).
 5. **What the TV can decode** (`core/HlsFilter.kt`): before an HLS master goes to the TV, the tablet reads it and
    leaves out variants above Settings → TV picture (default ≤1080p, H.264 only, ≤60 fps; the limit is on the short side,
    so a portrait 1080x1920 video keeps 1080p, and the long side may be at most 16/9 of it). YouTube offers up to
@@ -439,7 +440,7 @@ the tablet or from the TV):
 | `pennico.github.io` | both | the update site: its signed index at start and once a day, the APK when you press Update |
 | `api.github.com`, `github.com` | tablet | yt-dlp updates (weekly if "Update every week" is on, or Update now): the release, its file and its `SHA2-256SUMS` |
 | `duckduckgo.com` | tablet | words typed in the address bar that aren't an address |
-| `archive.org`, `test-streams.mux.dev`, `hlsjs.video-dev.org`, `framatube.org` | both | the public test videos and pages, only when you open one or test a receiver |
+| `archive.org`, `test-streams.mux.dev`, `hlsjs.video-dev.org`, `framatube.org`, `vimeo.com` (tablet), `www.ted.com` (TV) | both | the public test videos and pages, only when you open one or test a receiver |
 
 yt-dlp itself fetches the page it is asked about from that site, and the tablet's start page loads the thumbnails of
 recent casts from their sites (without a Referer). There is no telemetry, no analytics and no crash reporting.
@@ -486,9 +487,12 @@ refuses a tree with changes or untracked files, or a HEAD that isn't the tag `v<
 versionName); runs `tools/build.sh --pair`; builds `:app:assembleRelease :tv:assembleRelease` with the release key
 from `$TABCAST_KEYDIR`; checks both with `tools/check-release-apk.sh` (package, versionCode and versionName, not
 debuggable, signer certificate SHA-256 `4ea83c17…`, the shipped filter lists, the native library, the bundled archives
-the same as in the debug build); writes `dist/release/tab-cast-<v>.apk`, `dist/release/tab-cast-tv-<v>.apk` and
-`dist/release/SHA256SUMS`; and scans both APKs with `scripts/scan-apk.sh`. `tools/release.sh --untagged` runs the same
-steps on the tree as it is into `dist/release-untagged/` (a trial, never published).
+the same as in the debug build, and `tools/check-third-party.py`: `THIRD_PARTY.md` names every native library, every
+library of the bundled Python archive and every Rust crate the FCast SDK's library carries); scans both APKs with
+`scripts/scan-apk.sh` (a release needs `PRIVATE_PATTERNS` or `private/patterns.txt`); and only when all of that passed
+puts `tab-cast-<v>.apk`, `tab-cast-tv-<v>.apk` and `SHA256SUMS` into `dist/release/` (a failed run leaves none).
+`tools/release.sh --untagged` runs the same steps on the tree as it is into `dist/release-untagged/` (a trial, never
+published).
 
 The mirroring probe (`probe/`) is not part of the default build: Gradle includes it only with `-Pprobe`.
 
@@ -546,9 +550,9 @@ native/      shared C (RGBA -> YUV 4:2:0 for the mirroring encoder) + host tests
 probe/       mirroring probe (separate debug app): capture/encode/projection measurements on a device
 jstest/      headless-Chromium recorder for the catch replay, screenshots
 mac/         Tab Cast for Mac (menu bar app; built with make on a Mac)
-tools/       env.sh, build.sh (debug APKs), release.sh + check-release-apk.sh (release APKs), publish-fdroid.sh +
-             fdroid/ (update site: metadata, What's new), fetch-filters.sh, make-licences.py + licences/ (the in-app
-             licences page), make-shortcut.py, icon/, run-probe*.sh
+tools/       env.sh, build.sh (debug APKs), release.sh + check-release-apk.sh + check-third-party.py (release APKs),
+             publish-fdroid.sh + fdroid/ (update site: metadata, What's new), fetch-filters.sh, make-licences.py +
+             licences/ (the in-app licences page), make-shortcut.py, icon/, run-probe*.sh
 scripts/     scan-private.sh, scan-apk.sh, test-scan-private.sh
 gradle/      the wrapper (with the distribution's SHA-256) and verification-metadata.xml
 ```

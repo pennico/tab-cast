@@ -1,1 +1,1 @@
-Tab Cast 0.6.1: steadier Mirror screen, links to other apps only after your tap, checked yt-dlp updates, an unreachable TV no longer keeps the tablet awake, and logs without sign-in tokens. Safer on a shared Wi-Fi.
+Tab Cast 0.6.1: steadier Mirror screen, links to other apps only after your tap, checked yt-dlp updates, an unreachable TV no longer keeps the tablet awake, and web addresses in the logs without their query part (where sign-in tokens usually sit). Safer on a shared Wi-Fi.

@@ -45,8 +45,9 @@ unknown apps" for the self-update (Android asks again).
 
 ### Tablet
 
-1. **Check for updates**: ⋮ menu or sidebar › Check for updates opens Settings › Updates and checks; the TV remote's
-   "Check the TV for updates" asks the TV (nothing installs until someone presses Update).
+1. Check for updates is unchanged since 0.6.0 (⋮ menu or sidebar › Check for updates opens Settings › Updates and
+   checks); the TV remote's "Check the TV for updates" now gets an answer from a TV that has none to offer (see Tab
+   Cast TV 1). Nothing installs until someone presses Update.
 2. **Links to other apps only after a tap.** A page can open another app (store, maps, …) only from the main page,
    after your tap (or a redirect that tap started, within 5 s), and only after "Open in <app>?"; never into Tab Cast
    itself, and one question at a time. Addresses handed in by other apps must be web addresses (http/https).
@@ -108,13 +109,17 @@ unknown apps" for the self-update (Android asks again).
 4. Player errors: the count starts over once the film has played 10 s past the last one; retries wait 3, 6, 12, then
    24 s. The film buffer is 10–20 s, at most 32 MB. Opening a film (and deleting the previous one) no longer happens on
    the TV's main thread.
+5. A chosen sound track the TV can no longer play (say the sound system that passed DTS through was switched off)
+   no longer ends the film: the choice is dropped and the film plays on with a track the TV can play.
 
 ### Security and privacy (both apps)
 
 1. **The relay serves only its own cast**: the stream, the page and the hosts the cast's own playlists name (and
    same-site redirects of those). Anything else gets 403 before any request or cookie lookup. The browser's cookies go
-   only to the cast's own hosts. Addresses on the local network are refused unless the stream itself is on it. A relay
-   session ends after 2 h without requests (a running transfer counts as activity).
+   only to the cast's own hosts, and so do the page's Authorization and token headers (when checking a video, they
+   are dropped on a redirect to another site, as a browser does). Addresses on the local network are refused unless
+   the stream itself is on it. A relay session ends after 2 h without requests (a running transfer counts as
+   activity).
 2. **Other devices on the Wi-Fi can't crash Tab Cast TV.** An unpaired device may only pair (small messages, closed
    after 3 min); handshakes, unpaired links and queues are capped; the link, the web remote and the film and relay
    servers limit request heads and connections and catch every error on a connection.
@@ -152,9 +157,11 @@ unknown apps" for the self-update (Android asks again).
 1. `tools/build.sh` names debug APKs `dist/tab-cast-<v>-debug.apk` and `dist/tab-cast-tv-<v>-debug.apk`: they don't
    install over the release-signed apps.
 2. **`tools/release.sh`** builds both release APKs only from a clean tree whose HEAD is the tag `v<version>`, runs the
-   tests, checks them (`tools/check-release-apk.sh`: versions, the release certificate, filter lists, native library)
-   and writes `dist/release/tab-cast-<v>.apk`, `tab-cast-tv-<v>.apk` and one `SHA256SUMS`, then scans the APKs'
-   strings (`scripts/scan-apk.sh`). `--untagged` is a trial run into `dist/release-untagged/`.
+   tests, checks them (`tools/check-release-apk.sh`: versions, the release certificate, filter lists, native library,
+   every native part named in `THIRD_PARTY.md`) and scans the APKs' strings (`scripts/scan-apk.sh`, with the private
+   patterns), and only then writes `dist/release/tab-cast-<v>.apk`, `tab-cast-tv-<v>.apk` and one `SHA256SUMS`. A
+   failed check leaves no release files. `--untagged` is a trial run into `dist/release-untagged/`. The private-pattern
+   scan fails when a pattern is invalid or a file can't be read, instead of passing.
 3. `tools/publish-fdroid.sh` refuses an untagged or changed tree, uses `tools/release.sh`, starts from the published
    state every time, and scans the F-Droid checkout, its commit identity and message before committing.
 4. The Gradle wrapper checks the Gradle download's SHA-256, and every dependency is checked against
@@ -162,8 +169,8 @@ unknown apps" for the self-update (Android asks again).
    any checkout folder.
 5. The mirroring probe is built only on request (`-Pprobe`, `tools/build.sh --probe`).
 6. **Licences and source code** page in both apps (tablet Settings › Help, Tab Cast TV's start screen): Tab Cast's
-   licence and source address, every library with its version, licence and source, the notices they ask for and the
-   full licence texts; made from `THIRD_PARTY.md` by `tools/make-licences.py`. SPDX lines in the build scripts,
+   licence and source address, every library with its version, licence and source (including each library of the
+   bundled Python build and each Rust crate of the FCast SDK), the notices they ask for and the full licence texts; made from `THIRD_PARTY.md` by `tools/make-licences.py`. SPDX lines in the build scripts,
    manifests and the web remote page too. `jstest/run.sh --remote-shot` checks the web remote in every state.
 
 ### Compatibility

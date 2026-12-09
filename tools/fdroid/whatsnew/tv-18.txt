@@ -1,1 +1,1 @@
-Tab Cast TV 0.6.1: Check for updates works again, "Forget logins on this TV", the TV may sleep on the start screen (a cast wakes it), film and mirror controls in the web remote, and films that keep playing through more faults. Safer on a shared Wi-Fi.
+Tab Cast TV 0.6.1: Check for updates now checks and says when the TV is up to date, "Forget logins on this TV", the TV may sleep on the start screen (a cast wakes it), film and mirror controls in the web remote, and films that keep playing through more faults. Safer on a shared Wi-Fi.

@@ -33,8 +33,8 @@ a debug build again: a debug APK (`dist/*-debug.apk`) doesn't install over a rel
 4. `scripts/scan-private.sh` (and on an unpacked `git archive` of the commit).
 5. Commit, then tag the release commit: `git tag -a v<version>`.
 6. `tools/release.sh` on that clean, tagged tree: tests again, both release APKs, their checks (signer certificate
-   `4ea83c17…`), `dist/release/` with `SHA256SUMS`, `scripts/scan-apk.sh` on both. Those are the files for a GitHub
-   release.
+   `4ea83c17…`, `THIRD_PARTY.md` naming every native part), `scripts/scan-apk.sh` on both (needs the private
+   patterns), and only then `dist/release/` with `SHA256SUMS`. Those are the files for a GitHub release.
 7. Install on the tablet: `adb install --no-streaming -r dist/release/tab-cast-<v>.apk` (streamed installs fail on
    some devices: "splice failed: EINVAL"). If the tablet ever had to be uninstalled, apply the adb grants again
    (README, Install).
