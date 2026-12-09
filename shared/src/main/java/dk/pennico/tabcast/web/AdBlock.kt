@@ -48,6 +48,9 @@ object AdBlock {
     private var handler: Handler? = null
     private lateinit var app: Context
     private const val WEEK_MS = 7L * 24 * 3600 * 1000
+    /** After an update where lists didn't come (see [FilterLists.updateComplete]), the next try. */
+    private const val RETRY_MS = 6L * 3600 * 1000
+    private val retry = Runnable { maybeUpdate(force = false) }
 
     fun lists(ctx: Context): List<FilterLists.Entry> =
         FilterLists.parseManifest(ctx.assets.open(FilterLists.MANIFEST).bufferedReader().use { it.readText() })
@@ -135,8 +138,9 @@ object AdBlock {
         val age = System.currentTimeMillis() - stamp.lastModified()
         if (!force && stamp.exists() && age < WEEK_MS) return
         if (!force && !unmetered()) { AppLog.i("ad blocking: list update waits for Wi-Fi"); return }
-        var changed = 0
-        for (l in lists(app)) {
+        val fetched = HashSet<String>()
+        val lists = lists(app)
+        for (l in lists) {
             try {
                 val c = URL(l.url).openConnection() as HttpURLConnection
                 c.connectTimeout = 20_000; c.readTimeout = 60_000
@@ -148,15 +152,21 @@ object AdBlock {
                 val tmp = File(dir(app), "${l.name}.txt.gz.tmp")
                 GZIPOutputStream(tmp.outputStream()).bufferedWriter().use { it.write(text) }
                 tmp.renameTo(File(dir(app), "${l.name}.txt.gz"))
-                changed++
+                fetched += l.name
             } catch (e: Exception) {
                 AppLog.i("ad blocking: ${l.name} update failed: ${e.message}")
             }
         }
-        stamp.writeText("${System.currentTimeMillis()}")
-        stamp.setLastModified(System.currentTimeMillis())
-        AppLog.i("ad blocking: $changed lists downloaded; recompiling")
-        if (changed > 0) load(forceCompile = true)
+        handler?.removeCallbacks(retry)
+        if (FilterLists.updateComplete(lists, fetched) { File(dir(app), "$it.txt.gz").length() > 1000 }) {
+            stamp.writeText("${System.currentTimeMillis()}")
+            stamp.setLastModified(System.currentTimeMillis())
+        } else {
+            AppLog.i("ad blocking: ${lists.size - fetched.size} of ${lists.size} lists didn't come; trying again in 6 h")
+            handler?.postDelayed(retry, RETRY_MS)
+        }
+        AppLog.i("ad blocking: ${fetched.size} lists downloaded" + if (fetched.isNotEmpty()) "; recompiling" else "")
+        if (fetched.isNotEmpty()) load(forceCompile = true)
     }
 
     /** CSS hiding [selectors]: `:is()` ignores a selector this WebView doesn't understand instead of dropping the rule. */

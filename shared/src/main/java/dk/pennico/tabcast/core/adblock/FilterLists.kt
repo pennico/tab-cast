@@ -45,6 +45,17 @@ object FilterLists {
         return b.build() to b
     }
 
+    /**
+     * Is a list update done until next week? Yes when every list came ([fetched]: the names that downloaded and
+     * looked like a list), or when some came and every one that failed is still there (shipped, or [have] an earlier
+     * download). A list the apps would lack (download-only, never fetched) or a run where nothing came (no internet
+     * behind the Wi-Fi, a sign-in page) means: try again soon.
+     */
+    fun updateComplete(lists: List<Entry>, fetched: Set<String>, have: (String) -> Boolean): Boolean {
+        if (lists.all { it.name in fetched }) return true
+        return fetched.isNotEmpty() && lists.all { it.name in fetched || it.shipped || have(it.name) }
+    }
+
     /** "112,912 network rules, 25,137 hiding rules" for the log and the settings. */
     fun counts(e: FilterEngine): String =
         "%,d network rules, %,d hiding rules".format(e.info["count.network"]?.toIntOrNull() ?: 0, e.info["count.hiding"]?.toIntOrNull() ?: 0)

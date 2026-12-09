@@ -299,6 +299,9 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
 
     private val interceptErrors = java.util.concurrent.atomic.AtomicInteger()
 
+    /** Headers of a redirect rule's neutral answer: any page may read it (scripts, XHR), nothing is cached. */
+    private val neutralHeaders = mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-store")
+
     /**
      * Request hook for the page (WebViewClient) and its service workers (ServiceWorkerClient). Called on Chromium's
      * network threads: it must not touch [web]. A failure here is logged and the request passes through untouched.
@@ -318,10 +321,16 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
             val eng = AdBlock.engine
             val level = adLevel
             if (eng != null && level != Level.OFF && Urls.isHttp(url)) {
-                val r = FilterEngine.Request(url, T.of(url, request.requestHeaders, false), session.pageUrl)
+                val headers = request.requestHeaders
+                // the frame that asked (its Referer), so list exceptions for embedded players apply
+                val frame = headers?.let { CatchSession.frameFromHeaders(it) }
+                val r = FilterEngine.Request(url, T.of(url, headers, false), session.pageUrl, frame)
                 if (eng.check(r, level) == FilterEngine.Verdict.BLOCK) {
                     adBlocked.incrementAndGet()
-                    return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                    // a redirect rule's neutral answer (an empty script, a transparent GIF, …) keeps the page working
+                    val red = eng.redirectFor(r)
+                        ?: return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                    return WebResourceResponse(red.mime, red.encoding, 200, "OK", neutralHeaders, red.open())
                 }
             }
         }

@@ -122,7 +122,7 @@ class FilterBuilder {
 
     // -------------------------------------------------------------------------------------------------- network
 
-    private val skipOptions = setOf("popup", "popunder", "redirect-rule", "csp", "removeparam", "urlskip", "uritransform",
+    private val skipOptions = setOf("popup", "popunder", "csp", "removeparam", "urlskip", "uritransform",
         "urltransform", "replace", "permissions", "header", "method", "to", "denyallow", "rewrite", "empty", "mp4", "cname",
         "inline-script", "inline-font", "webrtc", "specifichide", "shide", "genericblock", "ipaddress", "requestheader",
         "responseheader", "jsonprune", "xmlprune", "cookie", "stealth", "network", "content", "jsinject", "extension", "app")
@@ -144,6 +144,8 @@ class FilterBuilder {
         var domains: List<Pair<String, Boolean>>? = null
         var badfilter = false
         var pageOnly = false
+        var redirect: String? = null
+        var redirectOnly = false
         for (o in opts) {
             val neg = o.startsWith('~')
             val name = o.removePrefix("~").substringBefore('=').lowercase()
@@ -170,11 +172,23 @@ class FilterBuilder {
                 "badfilter" -> badfilter = true
                 "generichide", "ghide" -> { flags = flags or FilterEngine.F_GENERICHIDE; pageOnly = true }
                 "elemhide", "ehide" -> { flags = flags or FilterEngine.F_ELEMHIDE; pageOnly = true }
-                "redirect", "reason", "_", "" -> {}
+                "redirect", "redirect-rule" -> {
+                    // an exception for a redirect only cancels the redirect (the block stays): not done here
+                    if (exception || neg) { count("skipped.redirect-exception"); return }
+                    redirect = value; redirectOnly = name == "redirect-rule"
+                }
+                "reason", "_", "" -> {}
                 else -> { count(if (name in skipOptions) "skipped.option.$name" else "skipped.unknown-option"); return }
             }
         }
         if (pageOnly && !exception) { count("skipped.unknown-option"); return }
+        if (redirect != null) {
+            // Simple resources are built in; a script shim or a media stub isn't: then the rule is skipped (a plain
+            // block where the list wants a stub would break the page's player).
+            val res = Redirect.of(redirect)
+            if (res == null) { count("skipped.redirect-resource"); return }
+            flags = flags or res.flag or if (redirectOnly) FilterEngine.F_REDIRECT_ONLY else 0
+        }
         var typeMask = if (types != 0) types else T.DEFAULT
         typeMask = typeMask and negTypes.inv()
         if (pageOnly && types == 0) typeMask = 0
@@ -204,6 +218,7 @@ class FilterBuilder {
         }
         val r = Net(flags, if (host != null) null else s, host, domains, line)
         if (exception) { allows += r; count("network.exception") } else { blocks += r; count(if (host != null) "network.hosts" else "network.patterns") }
+        if (redirect != null) count(if (redirectOnly) "network.redirect-rule" else "network.redirect")
     }
 
     private fun validHost(h: String) = h.isNotEmpty() && h.length < 254 && '.' in h &&

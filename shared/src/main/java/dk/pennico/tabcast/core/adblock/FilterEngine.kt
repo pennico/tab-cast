@@ -10,10 +10,15 @@ import java.io.IOException
  * Brave's adblock-rust reads), compiled into primitive arrays so 150k rules take a few MB and match in microseconds.
  *
  * Network rules: `||host^`, `|start`, `end|`, `*`, `^`, `@@` exceptions, options for request types, first/third
- * party, `domain=`/`from=`, `important`, `match-case`, `badfilter`, `redirect` (as a block), `generichide`/`elemhide`
- * and `document` exceptions (page-level), `document` blocks (navigation to ad/malware pages). Rules this engine can't
- * apply faithfully (regex patterns, `csp`, `removeparam`, `redirect-rule`, `denyallow`, `popup`, …) are skipped and
- * counted, never half-applied.
+ * party, `domain=`/`from=`, `important`, `match-case`, `badfilter`, `generichide`/`elemhide` and `document` exceptions
+ * (page-level), `document` blocks (navigation to ad/malware pages). `redirect=`/`redirect-rule=` with a simple
+ * resource (empty script, text, CSS, JSON or frame, a transparent GIF or PNG) answer that neutral resource
+ * ([Redirect]); those naming a script shim or a media stub (google-ima.js, noopmp4-1s, …) need code this engine
+ * doesn't ship and are skipped. Rules this engine can't apply faithfully (regex patterns, `csp`, `removeparam`,
+ * `denyallow`, `popup`, …) are skipped and counted, never half-applied.
+ *
+ * Context: `domain=` and first/third party look at the top page. An exception also applies when they match the frame
+ * that made the request (an embedded player), so list exceptions for players work; blocks keep the top page only.
  *
  * Element hiding: `domain##selector`, `##selector`, `#@#` exceptions; selectors that need a script (uBO procedural
  * operators, scriptlets, `:style`, HTML filters) are skipped. Generic selectors are indexed by their leading class or
@@ -34,8 +39,11 @@ class FilterEngine internal constructor(
         companion object { fun of(s: String?): Level? = entries.firstOrNull { it.label == s?.lowercase() } }
     }
 
-    /** One request: its URL, the type (see [T]) and the page it belongs to. */
-    class Request(val url: String, val type: Int, pageUrl: String) {
+    /**
+     * One request: its URL, the type (see [T]), the page it belongs to and, when known, the frame that made it (its
+     * Referer). The frame only widens exceptions (see the class comment).
+     */
+    class Request(val url: String, val type: Int, pageUrl: String, frameUrl: String? = null) {
         val lower: String = url.lowercase()
         internal val hostStart: Int
         internal val hostEnd: Int
@@ -43,15 +51,24 @@ class FilterEngine internal constructor(
         val pageHost: String
         val thirdParty: Boolean
         internal val pageSuffixes: LongArray
+        /** The requesting frame's host when it differs from the page's, else null. */
+        val frameHost: String?
+        internal val frameThirdParty: Boolean
+        internal val frameSuffixes: LongArray?
         init {
             val r = Domains.hostRange(lower)
             hostStart = r.first; hostEnd = r.last + 1
             host = lower.substring(hostStart, hostEnd)
-            val pr = Domains.hostRange(pageUrl)
-            pageHost = pageUrl.substring(pr.first, pr.last + 1).lowercase()
+            pageHost = hostOf(pageUrl)
             thirdParty = pageHost.isNotEmpty() && Domains.site(host) != Domains.site(pageHost)
-            pageSuffixes = Domains.suffixStarts(pageHost).map { Domains.hash(pageHost, it) }.toLongArray()
+            pageSuffixes = suffixes(pageHost)
+            frameHost = frameUrl?.let { hostOf(it) }?.takeIf { it.isNotEmpty() && it != pageHost }
+            frameThirdParty = frameHost != null && Domains.site(host) != Domains.site(frameHost)
+            frameSuffixes = frameHost?.let { suffixes(it) }
         }
+
+        private fun hostOf(u: String): String { val pr = Domains.hostRange(u); return u.substring(pr.first, pr.last + 1).lowercase() }
+        private fun suffixes(h: String) = Domains.suffixStarts(h).map { Domains.hash(h, it) }.toLongArray()
     }
 
     enum class Verdict { NONE, BLOCK, ALLOW }
@@ -60,17 +77,26 @@ class FilterEngine internal constructor(
     fun check(r: Request, level: Level): Verdict {
         if (level == Level.OFF) return Verdict.NONE
         if (level == Level.STANDARD && !r.thirdParty) return Verdict.NONE
-        val b = find(block, r) { true }
+        val b = find(block, r, exception = false) { block.flags[it] and F_REDIRECT_ONLY == 0 }
         if (b < 0) return Verdict.NONE
         if (block.flags[b] and F_IMPORTANT != 0) return Verdict.BLOCK
-        return if (find(allow, r) { true } >= 0) Verdict.ALLOW else Verdict.BLOCK
+        return if (find(allow, r, exception = true) { true } >= 0) Verdict.ALLOW else Verdict.BLOCK
+    }
+
+    /**
+     * For a request [check] blocked: the neutral resource a `redirect=`/`redirect-rule=` rule asks to answer instead of
+     * an error (an empty script, a transparent GIF, …), or null for a plain block.
+     */
+    fun redirectFor(r: Request): Redirect? {
+        val id = find(block, r, exception = false) { block.flags[it] and F_RESOURCE != 0 }
+        return if (id < 0) null else Redirect.ofFlags(block.flags[id])
     }
 
     /** Page-level exceptions of a page URL: [PAGE_ALLOWED] (no blocking at all), [PAGE_GENERICHIDE], [PAGE_ELEMHIDE]. */
     fun pageFlags(pageUrl: String): Int {
         val r = Request(pageUrl, T.DOCUMENT, pageUrl)
         var out = 0
-        find(allow, r, typeCheck = false) { id ->
+        find(allow, r, exception = true, typeCheck = false) { id ->
             val f = allow.flags[id]
             if (f and T.DOCUMENT != 0) out = out or PAGE_ALLOWED
             if (f and F_GENERICHIDE != 0) out = out or PAGE_GENERICHIDE
@@ -83,9 +109,9 @@ class FilterEngine internal constructor(
     /** A navigation to a known ad/malware page (`$document` block rules), e.g. a pop-under. */
     fun blocksDocument(url: String, fromPage: String): Boolean {
         val r = Request(url, T.DOCUMENT, fromPage)
-        val b = find(block, r) { id -> block.flags[id] and T.DOCUMENT != 0 }
+        val b = find(block, r, exception = false) { id -> block.flags[id] and T.DOCUMENT != 0 && block.flags[id] and F_REDIRECT_ONLY == 0 }
         if (b < 0) return false
-        return find(allow, r) { id -> allow.flags[id] and T.DOCUMENT != 0 } < 0
+        return find(allow, r, exception = true) { id -> allow.flags[id] and T.DOCUMENT != 0 } < 0
     }
 
     /** Is the host (or a parent) on a host list as a plain `||host^` rule (the Cast list hides those). */
@@ -95,7 +121,7 @@ class FilterEngine internal constructor(
             var id = block.lookupHost(Domains.hash(h, s))
             while (id >= 0) {
                 val f = block.flags[id]
-                if (f and (F_FIRST or F_THIRD) == 0 && block.domRef[id] < 0 && f and T.DEFAULT == T.DEFAULT) return true
+                if (f and (F_FIRST or F_THIRD or F_REDIRECT_ONLY) == 0 && block.domRef[id] < 0 && f and T.DEFAULT == T.DEFAULT) return true
                 id = block.next[id]
             }
         }
@@ -143,28 +169,37 @@ class FilterEngine internal constructor(
 
     private fun selector(id: Int) = String(pool, cos.selOff[id], cos.selLen[id], Charsets.UTF_8)
 
+    /** Every network pattern (block and allow) as pool, offset, length, flags: tests run matchers over them. */
+    internal fun forEachPattern(f: (ByteArray, Int, Int, Int) -> Unit) {
+        for (idx in listOf(block, allow)) for (id in idx.flags.indices) if (idx.patLen[id] >= 0) f(pool, idx.patOff[id], idx.patLen[id], idx.flags[id])
+    }
+
     /** Bytes held by the engine's arrays (what the matcher costs in memory, without object headers). */
     fun memoryBytes(): Long = pool.size.toLong() + block.bytes() + allow.bytes() + cos.bytes() + domPool.size * 8L
 
     // ---------------------------------------------------------------------------------------------- matching
 
-    /** First filter of [idx] matching [r] and [accept], or -1. Important block filters are returned first. */
-    private inline fun find(idx: NetIndex, r: Request, typeCheck: Boolean = true, accept: (Int) -> Boolean): Int {
+    /**
+     * First filter of [idx] matching [r] and [accept], or -1. Important block filters are returned first. [exception]:
+     * [idx] holds exceptions (they also match on the requesting frame and on any type the request may be).
+     */
+    private inline fun find(idx: NetIndex, r: Request, exception: Boolean, typeCheck: Boolean = true, accept: (Int) -> Boolean): Int {
         var found = -1
         // 1. plain host rules, via the request host and its parents
         val host = r.host
         for (s in Domains.suffixStarts(host)) {
             var id = idx.lookupHost(Domains.hash(host, s))
             while (id >= 0) {
-                if (matches(idx, id, r, typeCheck) && accept(id)) {
+                if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
                     if (idx.flags[id] and F_IMPORTANT != 0) return id
                     if (found < 0) found = id
                 }
                 id = idx.next[id]
             }
         }
-        // 2. pattern rules, via the URL's tokens
+        // 2. pattern rules, via the URL's tokens (each token's rules once, however often the URL repeats it)
         val u = r.lower
+        var seen: SlotSet? = null
         var i = 0
         while (i < u.length) {
             if (!tokenChar(u[i])) { i++; continue }
@@ -173,10 +208,11 @@ class FilterEngine internal constructor(
             if (i - a < 2) continue
             val slot = idx.tokenSlot(Domains.hash32(u, a, i))
             if (slot < 0) continue
+            if (!(seen ?: SlotSet().also { seen = it }).add(slot)) continue
             val end = idx.tokStart[slot] + idx.tokCount[slot]
             for (k in idx.tokStart[slot] until end) {
                 val id = idx.tokIds[k]
-                if (matches(idx, id, r, typeCheck) && accept(id)) {
+                if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
                     if (idx.flags[id] and F_IMPORTANT != 0) return id
                     if (found < 0) found = id
                 }
@@ -184,7 +220,7 @@ class FilterEngine internal constructor(
         }
         // 3. the few rules without a usable token
         for (id in idx.untok) {
-            if (matches(idx, id, r, typeCheck) && accept(id)) {
+            if (matches(idx, id, r, typeCheck, exception) && accept(id)) {
                 if (idx.flags[id] and F_IMPORTANT != 0) return id
                 if (found < 0) found = id
             }
@@ -192,17 +228,31 @@ class FilterEngine internal constructor(
         return found
     }
 
-    private fun matches(idx: NetIndex, id: Int, r: Request, typeCheck: Boolean): Boolean {
+    private fun matches(idx: NetIndex, id: Int, r: Request, typeCheck: Boolean, exception: Boolean): Boolean {
         val f = idx.flags[id]
-        if (typeCheck && f and r.type == 0) return false
-        if (f and F_THIRD != 0 && !r.thirdParty) return false
-        if (f and F_FIRST != 0 && r.thirdParty) return false
-        if (!domainsAllow(idx.domRef[id], r.pageSuffixes)) return false
+        if (typeCheck && !typeOk(f, r.type, exception)) return false
+        val ref = idx.domRef[id]
+        if (!(partyOk(f, r.thirdParty) && domainsAllow(ref, r.pageSuffixes))) {
+            // an exception also applies when the requesting frame (an embedded player) is its context
+            val fs = r.frameSuffixes
+            if (!exception || fs == null || !(partyOk(f, r.frameThirdParty) && domainsAllow(ref, fs))) return false
+        }
         val len = idx.patLen[id]
         if (len < 0) return true // plain host rule: the host lookup was the match
         val text = if (f and F_MATCH_CASE != 0) r.url else r.lower
         return Pattern.matches(pool, idx.patOff[id], len, f, text, r.hostStart, r.hostEnd)
     }
+
+    private fun partyOk(f: Int, thirdParty: Boolean) =
+        !(f and F_THIRD != 0 && !thirdParty) && !(f and F_FIRST != 0 && thirdParty)
+
+    /**
+     * Type check. A request that may be a media element's load or a player's XHR/fetch ([T.MEDIA_OR_XHR]) is blocked
+     * only by a rule that covers both, so `$media` rules for ad videos don't hit a player's own segments; an
+     * exception applies when it covers either.
+     */
+    private fun typeOk(f: Int, t: Int, exception: Boolean) =
+        if (!exception && t and T.MEDIA_OR_XHR == T.MEDIA_OR_XHR) f and t == t else f and t != 0
 
     /** `domain=` check: the most specific listed parent of the page decides; with no listed parent, includes must be absent. */
     private fun domainsAllow(ref: Int, pageSuffixes: LongArray): Boolean {
@@ -222,6 +272,8 @@ class FilterEngine internal constructor(
 
     companion object {
         // flags: bits 0-11 request types (T), then:
+        /** A `redirect-rule`: answers its resource when another rule blocks the request, never blocks by itself. */
+        const val F_REDIRECT_ONLY = 1 shl 12
         const val F_IMPORTANT = 1 shl 13
         const val F_THIRD = 1 shl 14
         const val F_FIRST = 1 shl 15
@@ -231,6 +283,9 @@ class FilterEngine internal constructor(
         const val F_ANCHOR_END = 1 shl 19
         const val F_GENERICHIDE = 1 shl 20
         const val F_ELEMHIDE = 1 shl 21
+        /** Bits 22-25: the [Redirect] resource of a redirect rule (its ordinal + 1), 0 for none. */
+        internal const val RESOURCE_SHIFT = 22
+        const val F_RESOURCE = 0xF shl RESOURCE_SHIFT
 
         const val PAGE_ALLOWED = 1
         const val PAGE_GENERICHIDE = 2
@@ -239,7 +294,7 @@ class FilterEngine internal constructor(
         internal fun tokenChar(c: Char) = c in 'a'..'z' || c in '0'..'9' || c == '%'
 
         private const val MAGIC = 0x54434142 // "TCAB"
-        private const val VERSION = 1
+        private const val VERSION = 2
 
         fun read(inp: DataInputStream): FilterEngine {
             if (inp.readInt() != MAGIC || inp.readInt() != VERSION) throw IOException("not a Tab Cast filter cache (or an old one)")
@@ -275,6 +330,11 @@ object T {
     const val ALL = 4095
     /** A request whose type can't be told from its URL and headers: the usual script/XHR/beacon kinds. */
     const val UNKNOWN = SCRIPT or XHR or OTHER or PING
+    /**
+     * A media file (by its extension or a byte range) with no sign of a media element loading it: a `<video>`'s own
+     * load, or a player (hls.js, Shaka, dash.js) fetching segments and playlists by XHR/fetch, as most players do.
+     */
+    const val MEDIA_OR_XHR = MEDIA or XHR
 
     /** The type of a WebView request from its URL and headers (WebView doesn't say). */
     fun of(url: String, headers: Map<String, String>?, mainFrame: Boolean): Int {
@@ -290,7 +350,8 @@ object T {
                 "css" -> return STYLESHEET
                 "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "bmp" -> return IMAGE
                 "woff", "woff2", "ttf", "otf", "eot" -> return FONT
-                "mp4", "webm", "m3u8", "mpd", "ts", "m4s", "mp3", "aac", "m4a", "ogg", "m4v", "mov" -> return MEDIA
+                "mp4", "webm", "m3u8", "mpd", "ts", "m4s", "mp3", "aac", "m4a", "ogg", "m4v", "mov" ->
+                    return if (mediaElement(headers)) MEDIA else MEDIA_OR_XHR
                 "html", "htm" -> return SUBDOCUMENT
             }
         }
@@ -301,51 +362,154 @@ object T {
             if (k.equals("Range", true)) range = true
         }
         val a = accept
+        val ranged = if (mediaElement(headers)) MEDIA else MEDIA_OR_XHR
         return when {
-            a == null -> if (range) MEDIA else UNKNOWN
+            a == null -> if (range) ranged else UNKNOWN
             a.startsWith("text/css") -> STYLESHEET
             a.startsWith("image/") -> IMAGE
             a.startsWith("text/html") -> SUBDOCUMENT
-            a.startsWith("video/") || a.startsWith("audio/") || range -> MEDIA
+            a.startsWith("video/") || a.startsWith("audio/") -> MEDIA
+            range -> ranged
             a.startsWith("application/json") || a.contains("javascript") && !a.startsWith("*/*") -> XHR or SCRIPT
             else -> UNKNOWN
         }
     }
+
+    /**
+     * Signs that a media element (not a script) loads it: Chromium's media loader asks for an open byte range
+     * ("bytes=0-", "bytes=65536-"); players asking by XHR/fetch send no range or a closed one ("bytes=0-1327").
+     */
+    private fun mediaElement(headers: Map<String, String>?): Boolean {
+        headers ?: return false
+        for ((k, v) in headers) {
+            if (k.equals("Accept", true)) { val a = v.trimStart().lowercase(); if (a.startsWith("video/") || a.startsWith("audio/")) return true }
+            if (k.equals("Range", true)) {
+                val r = v.trim().lowercase()
+                if (r.startsWith("bytes=") && r.endsWith("-") && r.length > 7 && r.substring(6, r.length - 1).all { it.isDigit() }) return true
+            }
+        }
+        return false
+    }
 }
 
-/** ABP pattern matching over the pattern pool: `*` any run, `^` a separator or the end, anchors from the flags. */
+private fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+/**
+ * The neutral resources a `redirect=`/`redirect-rule=` rule may answer with: uBlock Origin's simple ones (and their
+ * names and aliases there), built in. Rules naming anything else (script shims, media stubs) are skipped.
+ */
+enum class Redirect(val mime: String, private val body: ByteArray, vararg val names: String) {
+    NOOP_JS("application/javascript", ByteArray(0), "noopjs", "noop.js", "abp-resource:blank-js"),
+    NOOP_TEXT("text/plain", ByteArray(0), "nooptext", "noop.txt", "abp-resource:blank-text"),
+    NOOP_CSS("text/css", ByteArray(0), "noopcss", "noop.css", "abp-resource:blank-css"),
+    NOOP_JSON("application/json", "{}".toByteArray(), "noopjson", "noop.json"),
+    NOOP_FRAME("text/html", "<!DOCTYPE html><html><head></head><body></body></html>".toByteArray(), "noopframe", "noop.html",
+        "abp-resource:blank-html"),
+    GIF_1X1("image/gif", hex("47494638396101000100800000000000ffffff21f90401000000002c000000000100010000020144003b"),
+        "1x1.gif", "1x1-transparent.gif", "abp-resource:1x1-transparent-gif"),
+    PNG_2X2("image/png", hex("89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d240000000b4944415478da636040070000120001e4558de70000000049454e44ae426082"),
+        "2x2.png", "2x2-transparent.png", "abp-resource:2x2-transparent-png"),
+    PNG_3X2("image/png", hex("89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a0000000b4944415478da6360c00500001a00012f9897a60000000049454e44ae426082"),
+        "3x2.png", "3x2-transparent.png", "abp-resource:3x2-transparent-png"),
+    PNG_32X32("image/png", hex("89504e470d0a1a0a0000000d4948445200000020000000200806000000737a7af40000001a4944415478daedc101010000008220ffaf6e484001000000ef0610200001c9b5c3b10000000049454e44ae426082"),
+        "32x32.png", "32x32-transparent.png", "abp-resource:32x32-transparent-png");
+
+    /** The charset for WebView's response: text resources are UTF-8, images have none. */
+    val encoding: String? get() = if (mime.startsWith("image/")) null else "utf-8"
+    val size: Int get() = body.size
+    fun open(): java.io.InputStream = java.io.ByteArrayInputStream(body)
+
+    internal val flag: Int get() = (ordinal + 1) shl FilterEngine.RESOURCE_SHIFT
+
+    companion object {
+        private val byName = entries.flatMap { r -> r.names.map { it to r } }.toMap()
+
+        /** The resource of a `redirect=` value (uBO's ":priority" suffix ignored), or null when it isn't built in. */
+        fun of(value: String): Redirect? = value.trim().lowercase().let { byName[it] ?: byName[it.substringBefore(':')] }
+
+        internal fun ofFlags(f: Int): Redirect? = ((f and FilterEngine.F_RESOURCE) ushr FilterEngine.RESOURCE_SHIFT).let { if (it == 0) null else entries[it - 1] }
+    }
+}
+
+/**
+ * ABP pattern matching over the pattern pool: `*` any run, `^` a separator or the end, anchors from the flags.
+ *
+ * Linear: the parts between stars are matched left to right, each at its first place after the previous one. That
+ * is enough because every part but the pattern's last character takes a fixed number of characters, so an earlier
+ * place never leaves less to match. A step cap ([MAX_STEPS]) bounds it on any URL; past it the rule doesn't match.
+ */
 internal object Pattern {
+    /** Characters compared at most for one rule against one URL (~1 ms); a URL that needs more doesn't match. */
+    const val MAX_STEPS = 1 shl 20
+
     private fun sep(c: Char) = !(c.isLetterOrDigit() || c == '_' || c == '-' || c == '.' || c == '%')
 
-    fun matches(p: ByteArray, o: Int, n: Int, flags: Int, s: String, hostStart: Int, hostEnd: Int): Boolean {
+    fun matches(p: ByteArray, o: Int, n: Int, flags: Int, s: String, hostStart: Int, hostEnd: Int): Boolean =
+        scan(p, o, n, flags, s, hostStart, hostEnd, MAX_STEPS) and 3L == MATCH
+
+    const val NO_MATCH = 0L
+    const val MATCH = 1L
+    const val GAVE_UP = 2L
+
+    /** [MATCH], [NO_MATCH] or [GAVE_UP] in the low 2 bits, the steps taken above them (for tests). */
+    fun scan(p: ByteArray, o: Int, n: Int, flags: Int, s: String, hostStart: Int, hostEnd: Int, maxSteps: Int): Long {
+        if (n == 0) return MATCH
         val end = o + n
-        if (n == 0) return true
         val first = star(p, o, end)
-        return when {
-            flags and FilterEngine.F_ANCHOR_HOST != 0 -> {
-                var pos = hostStart
-                while (pos < hostEnd) {
-                    if (pos == hostStart || s[pos - 1] == '.') {
-                        val e = seg(p, o, first, end, s, pos)
-                        if (e >= 0 && rest(p, first, end, flags, s, e)) return true
-                    }
-                    pos++
+        val anchorEnd = flags and FilterEngine.F_ANCHOR_END != 0
+        var steps = 0L
+        // 1. the part before the first star, where the anchors allow
+        val c0 = p[o].toInt().toChar()
+        var pos: Int
+        var limit: Int
+        when {
+            flags and FilterEngine.F_ANCHOR_HOST != 0 -> { pos = hostStart; limit = hostEnd - 1 }
+            flags and FilterEngine.F_ANCHOR_START != 0 -> { pos = 0; limit = 0 }
+            else -> { pos = 0; limit = s.length }
+        }
+        var at = -1
+        while (pos <= limit) {
+            val okStart = when {
+                flags and FilterEngine.F_ANCHOR_HOST != 0 -> pos == hostStart || s[pos - 1] == '.'
+                flags and FilterEngine.F_ANCHOR_START != 0 -> true
+                else -> first == o || c0 == '^' || (pos < s.length && s[pos] == c0)
+            }
+            if (okStart) {
+                steps += first - o + 1
+                if (steps > maxSteps) return steps shl 2 or GAVE_UP
+                val e = seg(p, o, first, end, s, pos)
+                if (e >= 0) {
+                    if (first == end) { if (!anchorEnd || e == s.length) return steps shl 2 or MATCH }
+                    else { at = e; break } // the earliest place is the best one (see the class comment)
                 }
-                false
             }
-            flags and FilterEngine.F_ANCHOR_START != 0 -> {
-                val e = seg(p, o, first, end, s, 0)
-                e >= 0 && rest(p, first, end, flags, s, e)
-            }
-            else -> {
-                val c0 = p[o].toInt().toChar()
-                for (pos in 0..s.length) {
-                    if (c0 != '^' && (pos >= s.length || s[pos] != c0)) continue
-                    val e = seg(p, o, first, end, s, pos)
-                    if (e >= 0 && rest(p, first, end, flags, s, e)) return true
+            pos++
+        }
+        if (at < 0) return steps shl 2 or NO_MATCH
+        // 2. each following part at its first place after the previous one; the last one may have to end the URL
+        var i = first
+        while (true) {
+            var a = i + 1
+            while (a < end && p[a] == '*'.code.toByte()) a++
+            if (a >= end) return steps shl 2 or MATCH // a trailing star takes the rest
+            val b = star(p, a, end)
+            val last = b == end
+            val c = p[a].toInt().toChar()
+            var q = at
+            var found = -1
+            while (q <= s.length) {
+                if (c == '^' || (q < s.length && s[q] == c)) {
+                    steps += b - a + 1
+                    if (steps > maxSteps) return steps shl 2 or GAVE_UP
+                    val e = seg(p, a, b, end, s, q)
+                    if (e >= 0 && (!last || !anchorEnd || e == s.length)) { found = e; break }
                 }
-                false
+                q++
             }
+            if (found < 0) return steps shl 2 or NO_MATCH
+            if (last) return steps shl 2 or MATCH
+            at = found
+            i = b
         }
     }
 
@@ -370,18 +534,36 @@ internal object Pattern {
         }
         return i
     }
+}
 
-    /** The rest of the pattern from [at] (a '*' or the end) against s from [pos]. */
-    private fun rest(p: ByteArray, at: Int, end: Int, flags: Int, s: String, pos: Int): Boolean {
-        if (at >= end) return flags and FilterEngine.F_ANCHOR_END == 0 || pos == s.length
-        val a = at + 1
-        val b = star(p, a, end)
-        if (a == b) return rest(p, b, end, flags, s, pos)
-        for (q in pos..s.length) {
-            val e = seg(p, a, b, end, s, q)
-            if (e >= 0 && rest(p, b, end, flags, s, e)) return true
+/** A small set of token slots (non-negative ints), growing with the URL's distinct tokens. */
+internal class SlotSet {
+    private var keys = IntArray(32) // slot + 1, 0 = empty
+    private var n = 0
+
+    /** Adds [slot]; false if it was there. */
+    fun add(slot: Int): Boolean {
+        if (2 * (n + 1) > keys.size) grow()
+        if (!put(keys, slot + 1)) return false
+        n++
+        return true
+    }
+
+    private fun put(t: IntArray, k: Int): Boolean {
+        val mask = t.size - 1
+        var i = (k * -0x61c88647 ushr 7) and mask
+        while (true) {
+            val e = t[i]
+            if (e == 0) { t[i] = k; return true }
+            if (e == k) return false
+            i = (i + 1) and mask
         }
-        return false
+    }
+
+    private fun grow() {
+        val t = IntArray(keys.size * 2)
+        for (k in keys) if (k != 0) put(t, k)
+        keys = t
     }
 }
 
