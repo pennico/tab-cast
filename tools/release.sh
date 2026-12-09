@@ -50,7 +50,8 @@ tmp=$(mktemp -d); chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 base64 -d "$KEYDIR/tab-cast-release.p12.b64" > "$tmp/app.p12"
 # release.env: NAME=value lines, read without sourcing (no shell evaluation of the values).
-TABCAST_RELEASE_STORE_PASSWORD=$(sed -n 's/^TABCAST_RELEASE_STORE_PASSWORD=//p' "$KEYDIR/release.env" | head -n1)
+val() { sed -n "s/^$1=//p" "$KEYDIR/release.env" | head -n1; }
+TABCAST_RELEASE_STORE_PASSWORD=$(val TABCAST_RELEASE_STORE_PASSWORD)
 [ -n "$TABCAST_RELEASE_STORE_PASSWORD" ] || { echo "release.env lacks the TABCAST_RELEASE_STORE_PASSWORD line" >&2; exit 1; }
 export TABCAST_RELEASE_STORE="$tmp/app.p12" TABCAST_RELEASE_STORE_PASSWORD TABCAST_RELEASE_KEY_ALIAS=tab-cast
 

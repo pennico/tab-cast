@@ -65,7 +65,8 @@ tmp=$(mktemp -d); chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 base64 -d "$KEYDIR/fdroid-repo.p12.b64" > "$tmp/repo.p12"
 # release.env: NAME=value lines, read without sourcing (no shell evaluation of the values).
-REPO_PW=$(sed -n 's/^FDROID_REPO_STORE_PASSWORD=//p' "$KEYDIR/release.env" | head -n1)
+val() { sed -n "s/^$1=//p" "$KEYDIR/release.env" | head -n1; }
+REPO_PW=$(val FDROID_REPO_STORE_PASSWORD)
 [ -n "$REPO_PW" ] || { echo "release.env lacks the FDROID_REPO_STORE_PASSWORD line" >&2; exit 1; }
 
 # Tests, both release APKs from the tag, their checks and the APK scan (the app key is handled there).
