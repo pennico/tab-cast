@@ -62,6 +62,8 @@ class FilmCache(
     @Volatile private var budgetFull = false
     /** The chunk at the read position doesn't fit in the budget even after evicting all that may go. */
     @Volatile private var starved = false
+    /** Counts the read position's moves to another chunk (a seek, or playback going on), so the downloader notices. */
+    @Volatile private var headMoves = 0
     private var thread: Thread? = null
     private var readerFile: Pair<Int, RandomAccessFile>? = null
     private val readerLock = Any()
@@ -186,7 +188,7 @@ class FilmCache(
     private fun moveHead(pos: Long) {
         val before = (head / chunkSize).toInt()
         head = pos
-        if ((pos / chunkSize).toInt() != before) changed.signalAll()
+        if ((pos / chunkSize).toInt() != before) { headMoves++; changed.signalAll() }
     }
 
     // ---------------------------------------------------------------------------------------------- downloading
@@ -280,7 +282,8 @@ class FilmCache(
     /**
      * One HTTP request from where chunk [first] is missing bytes on: writes it, and goes on into the following chunks
      * while they are still what [planNext] wants next. Returns when the plan changes (the player jumped elsewhere, the
-     * cache is full) or the file ends.
+     * cache is full) or the file ends. The plan is looked at after the read position moves to another chunk, at least
+     * every [PLAN_CHECK_MS] and every megabyte, so a seek is served after the cap's current pause at any download limit.
      */
     private fun fetchFrom(first: Int) {
         var cur = first
@@ -294,6 +297,8 @@ class FilmCache(
         var t0 = nanoTime()
         var sent = 0L
         var sinceCheck = 0L
+        var seenMoves = headMoves
+        var checkedAt = t0
         try {
             while (!closed) {
                 val room = chunkLen(cur) - filled[cur]
@@ -306,6 +311,14 @@ class FilmCache(
                 sent += n
                 sinceCheck += n
                 if (!throttle(t0, sent, rate, cur)) return
+                val moves = headMoves
+                val now = nanoTime()
+                if (moves != seenMoves || now - checkedAt >= PLAN_CHECK_MS * 1_000_000) {
+                    seenMoves = moves
+                    checkedAt = now
+                    sinceCheck = 0
+                    if (!stillWanted(cur)) return
+                }
                 if (filled[cur] == chunkLen(cur)) {
                     raf.close()
                     val next = cur + 1
@@ -387,6 +400,9 @@ class FilmCache(
 
         /** The longest one pause of the download cap; the downloader looks at its plan between pauses. */
         internal const val MAX_PAUSE_MS = 1000L
+
+        /** The longest the downloader goes without looking at its plan while it fetches (also at a low download limit). */
+        internal const val PLAN_CHECK_MS = 500L
 
         /** Below this a film doesn't start well: the TV says its disk is too full. */
         const val MIN_BUDGET: Long = 64L shl 20

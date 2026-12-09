@@ -316,7 +316,7 @@ class FilmCacheTest {
         assertArrayEquals(data, c.readFully(0, data.size))
     }
 
-    /** A seek while the cap pauses is served after at most a second of pause, not after the whole pause. */
+    /** A seek while one long cap pause runs (a very low limit) is served after at most a second of it, not after the whole pause. */
     @Test fun aSeekDuringALongCapPauseIsServedSoon() {
         val data = film(4_000_000)
         val chunk = 128 shl 10
@@ -345,6 +345,42 @@ class FilmCacheTest {
         val at = opened.first { it.first / chunk == seekChunk }.second
         assertTrue("the seek's request after $at ms of pause: $opened", at <= FilmCache.MAX_PAUSE_MS)
         assertArrayEquals(data.copyOfRange(3_000_000, 3_001_000), c.readFully(3_000_000, 1000))
+    }
+
+    /**
+     * At the lowest download limit the tablet sends (2 Mbit/s: each pause about a quarter second) a seek is served
+     * after the pause that runs when it comes, not after the next megabyte or the end of the 4 MB chunk.
+     */
+    @Test fun aSeekAtTheLowestDownloadLimitIsServedSoon() {
+        val data = film(16 shl 20)
+        val chunk = 4 shl 20
+        val clock = AtomicLong()
+        val opened = CopyOnWriteArrayList<Pair<Long, Long>>() // (from, cache clock in ms)
+        val first = AtomicBoolean(true)
+        val seekTo = 12_000_000L
+        val c = cache("http://tablet/", data.size.toLong(), chunk = chunk, rate = 2_000_000,
+            open = { _, from ->
+                opened += from to clock.get() / 1_000_000
+                java.io.ByteArrayInputStream(data, from.toInt(), data.size - from.toInt())
+            },
+            setup = { fc ->
+                fc.nanoTime = { clock.get() }
+                fc.sleepMs = { ms ->
+                    if (first.getAndSet(false)) {
+                        // The player jumps to 75 % while the first pause runs.
+                        Thread { runCatching { fc.readFully(seekTo, 1000) } }.start()
+                        val end = System.currentTimeMillis() + 10_000
+                        while (fc.stats().head != seekTo && System.currentTimeMillis() < end) Thread.sleep(5)
+                    }
+                    clock.addAndGet(ms * 1_000_000)
+                }
+            })
+        val seekChunk = seekTo / chunk
+        waitFor { opened.any { it.first / chunk == seekChunk } }
+        val at = opened.first { it.first / chunk == seekChunk }.second
+        // One pause (64 kB at 2 Mbit/s, about 262 ms), not the next timed look at the plan.
+        assertTrue("the seek's request after $at ms of pause: $opened", at < FilmCache.PLAN_CHECK_MS)
+        assertArrayEquals(data.copyOfRange(seekTo.toInt(), seekTo.toInt() + 1000), c.readFully(seekTo, 1000))
     }
 
     @Test fun budgetMath() {
