@@ -8,6 +8,7 @@ import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.core.SiteRule
 import dk.pennico.tabcast.core.SiteRules
 import dk.pennico.tabcast.core.adblock.FilterEngine
+import dk.pennico.tabcast.link.LinkServer
 import dk.pennico.tabcast.link.Pairing
 import org.json.JSONArray
 import org.json.JSONObject
@@ -79,5 +80,19 @@ class PrefsPairStore(ctx: Context) : Pairing.Store {
         devices.forEach { a.put(JSONObject().put("id", it.id).put("name", it.name).put("kind", it.kind).put("hash", it.tokenHash)
             .put("created", it.created).put("seen", it.lastSeen)) }
         sp.edit().putString("devices", a.toString()).apply()
+    }
+}
+
+/** Addresses paired tablets connected from (newest first), so they get in after a restart while others hold the link. */
+class PrefsKnownStore(ctx: Context) : LinkServer.KnownStore {
+    private val sp = ctx.applicationContext.getSharedPreferences("pairing", Context.MODE_PRIVATE)
+
+    override fun load(): List<String> = try {
+        val a = JSONArray(sp.getString("known", "[]"))
+        (0 until a.length()).map { a.getString(it) }
+    } catch (e: Exception) { AppLog.e("paired addresses", e); emptyList() }
+
+    override fun save(addresses: List<String>) {
+        sp.edit().putString("known", JSONArray(addresses).toString()).apply()
     }
 }

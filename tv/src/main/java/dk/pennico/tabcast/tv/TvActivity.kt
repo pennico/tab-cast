@@ -419,6 +419,7 @@ class TvActivity : Activity() {
             }
         }
         s.log = { AppLog.i(it) }
+        s.knownStore = PrefsKnownStore(this)
         try {
             s.start()
             server = s

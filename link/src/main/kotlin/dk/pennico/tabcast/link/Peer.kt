@@ -237,16 +237,25 @@ class Peer(private val socket: Socket, val name: String) {
  * time (more are refused), [MAX_HANDSHAKES_PER_ADDRESS] and [MAX_UNPAIRED_PER_ADDRESS] of them from one device (its
  * oldest unpaired link makes room for a new one), a short HELLO, short messages (see [Peer]), no TV name, version, screen
  * or free space in the HELLO_ACK ([PAIRED_ONLY_ACK_KEYS]), and [UNPAIRED_MS] after connecting or after its last PIN to
- * pair before its link is closed. A device at an address a paired device used is not held back by what others hold.
+ * pair before its link is closed. A device at an address a paired device used is not held back by what others hold;
+ * with a [knownStore] those addresses (the last [MAX_KNOWN]) are kept across restarts of the TV app.
  */
 class LinkServer(private val port: Int = Wire.PORT, private val name: String = "tv",
                  private val helloAck: (Map<String, String>) -> Map<String, Any?>,
                  private val isAuthorized: (Map<String, String>) -> Boolean = { true },
                  private val onConnected: (Peer) -> Unit) {
+    /** Where the addresses paired devices connected from are kept (TV: SharedPreferences), newest first. */
+    interface KnownStore {
+        fun load(): List<String>
+        fun save(addresses: List<String>)
+    }
+
     @Volatile private var server: ServerSocket? = null
     @Volatile var active: Peer? = null
         private set
     @Volatile var log: (String) -> Unit = {}
+    /** Keeps the paired devices' addresses across restarts; set before [start]. */
+    @Volatile var knownStore: KnownStore? = null
 
     /** Monotonic milliseconds (replaceable in tests). */
     internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000 }
@@ -257,8 +266,9 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
     private val handshakesFrom = ConcurrentHashMap<InetAddress, Int>()
     /** Unpaired links and when each started (or last sent a PIN). */
     private val unpaired = ConcurrentHashMap<Peer, Long>()
-    /** Addresses a paired device connected from. */
-    private val known: MutableSet<InetAddress> = ConcurrentHashMap.newKeySet()
+    /** Addresses a paired device connected from, each with when it last did (a counter: higher is newer). */
+    private val known = ConcurrentHashMap<InetAddress, Long>()
+    private var knownSeq = 0L
 
     val localPort: Int get() = server?.localPort ?: port
 
@@ -268,6 +278,7 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
     internal val handshaking: Int get() = handshakes.get()
 
     fun start() {
+        loadKnown()
         val s = ServerSocket()
         s.reuseAddress = true
         s.bind(InetSocketAddress(port))
@@ -298,7 +309,7 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
                 val all = handshakes.incrementAndGet()
                 val mine = handshakesFrom.merge(from, 1, Int::plus)!!
                 counted = true
-                if (mine > MAX_HANDSHAKES_PER_ADDRESS || (all > MAX_HANDSHAKES && from !in known)) {
+                if (mine > MAX_HANDSHAKES_PER_ADDRESS || (all > MAX_HANDSHAKES && !isKnown(from))) {
                     counted = false
                     endHandshake(from)
                     try { c.close() } catch (_: Exception) {}
@@ -311,6 +322,39 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
                 try { c.close() } catch (_: Exception) {}
             }
         }
+    }
+
+    private fun isKnown(a: InetAddress) = known.containsKey(a)
+
+    /** A paired device connected from [a]: it stays known (also for the next start with a [knownStore]). */
+    private fun remember(a: InetAddress) {
+        synchronized(known) {
+            val newest = known.maxByOrNull { it.value }?.key
+            known[a] = ++knownSeq
+            if (newest == a) return   // nothing new to keep
+            while (known.size > MAX_KNOWN) known.minByOrNull { it.value }?.let { known.remove(it.key) }
+            val list = known.entries.sortedByDescending { it.value }.mapNotNull { it.key.hostAddress }
+            try { knownStore?.save(list) } catch (e: Throwable) { log("link: can't keep the paired devices' addresses: $e") }
+        }
+    }
+
+    private fun loadKnown() {
+        val list = try { knownStore?.load() ?: return } catch (e: Throwable) { log("link: can't read the paired devices' addresses: $e"); return }
+        synchronized(known) {
+            // Newest first in the store: the oldest gets the lowest counter. Only address literals (never a name lookup).
+            for (text in list.take(MAX_KNOWN).asReversed()) {
+                if (!isAddressLiteral(text)) continue
+                val a = try { InetAddress.getByName(text) } catch (_: Exception) { continue }
+                if (!known.containsKey(a)) known[a] = ++knownSeq
+            }
+        }
+    }
+
+    /** "192.0.2.7", "2001:db8::7", "fe80::7%wlan0": parsed without a name lookup. */
+    private fun isAddressLiteral(text: String): Boolean {
+        val a = text.substringBefore('%')
+        return a.isNotEmpty() && if (a.contains(':')) a.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+            else a.all { it.isDigit() || it == '.' }
     }
 
     private fun endHandshake(from: InetAddress) {
@@ -334,13 +378,13 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
             p.hello = hello
             p.authorized = ok
             val from = c.inetAddress
-            if (ok) known += from
+            if (ok) remember(from)
             if (!ok) {
                 synchronized(unpaired) {
                     // A device that connects again replaces its oldest unpaired link (it no longer reads that one).
                     val mine = unpaired.entries.filter { it.key.remoteAddress == from }.sortedBy { it.value }
                     for (i in 0..mine.size - MAX_UNPAIRED_PER_ADDRESS) mine[i].key.close(IOException("the device connected again"))
-                    if (unpaired.size >= MAX_UNPAIRED && from !in known) {
+                    if (unpaired.size >= MAX_UNPAIRED && !isKnown(from)) {
                         log("link: ${hello["name"] ?: "a device"} (${p.remote}) refused: $MAX_UNPAIRED devices already wait to pair")
                         c.close()
                         return
@@ -377,7 +421,7 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
         p.authorized = true
         p.pairingOnly = false
         unpaired.remove(p)
-        p.remoteAddress?.let { known += it }
+        p.remoteAddress?.let { remember(it) }
         makeActive(p)
     }
 
@@ -417,6 +461,8 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
         const val MAX_UNPAIRED = 8
         /** Unpaired links at a time from one device; a new one closes its oldest. */
         const val MAX_UNPAIRED_PER_ADDRESS = 2
+        /** Addresses of paired devices kept (the most recent ones). */
+        const val MAX_KNOWN = 16
         /** An unpaired link is closed this long after it connected or sent its last PIN (a PIN is valid for 2 minutes). */
         const val UNPAIRED_MS = 3 * 60_000L
         /** After a locked pairing answer, the device gets this long to read it before its link is closed. */

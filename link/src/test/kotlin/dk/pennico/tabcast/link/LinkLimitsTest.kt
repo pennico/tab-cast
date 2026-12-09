@@ -38,9 +38,10 @@ class LinkLimitsTest {
     private val tvAck = mapOf("name" to "Test TV", "app" to "Tab Cast TV 9.9", "screen" to "1920x1080", "acks" to 1,
         "files" to 1, "free" to 123456789L, "mirror" to 1)
 
-    private fun server(token: String = "good", setup: LinkServer.() -> Unit = {}, onPeer: (Peer) -> Unit = {}): LinkServer =
+    private fun server(token: String = "good", store: LinkServer.KnownStore? = null, setup: LinkServer.() -> Unit = {},
+                       onPeer: (Peer) -> Unit = {}): LinkServer =
         LinkServer(0, "tv", helloAck = { tvAck }, isAuthorized = { it["token"] == token }) { p -> onPeer(p) }
-            .also { it.setup(); it.start(); servers += it }
+            .also { it.knownStore = store; it.setup(); it.start(); servers += it }
 
     private fun socket(port: Int): Socket = Socket("127.0.0.1", port).also { sockets += it }
 
@@ -175,6 +176,47 @@ class LinkLimitsTest {
         }
         assertEquals("false", fresh.hello["paired"])
         fresh.close()
+    }
+
+    /** Keeps the addresses in memory, as the TV keeps them in its settings. */
+    private class MemoryStore(initial: List<String> = emptyList()) : LinkServer.KnownStore {
+        @Volatile var kept: List<String> = initial
+        override fun load() = kept
+        override fun save(addresses: List<String>) { kept = addresses }
+    }
+
+    /**
+     * After the TV app started again (a new server), a tablet paired before still gets in while other devices hold every
+     * handshake: its address was kept.
+     */
+    @Test fun aPairedTabletGetsInAfterARestartWhileOthersHoldEveryPlace() {
+        val store = MemoryStore()
+        val before = server(store = store)
+        linkFrom("127.0.0.9", before.localPort, mapOf("name" to "tablet", "token" to "good")).close()
+        assertEquals(listOf("127.0.0.9"), store.kept)
+        before.stop()
+
+        val s = server(store = store, setup = { handshakeMs = 60_000 })
+        val held = stalled(s.localPort, LinkServer.MAX_HANDSHAKES, LinkServer.MAX_HANDSHAKES_PER_ADDRESS)
+        assertTrue(waitFor { s.handshaking == LinkServer.MAX_HANDSHAKES })
+        assertTrue("a stranger is closed at once", closedWithin(socketFrom("127.0.0.8", s.localPort), 2000))
+        val again = try { linkFrom("127.0.0.9", s.localPort, mapOf("name" to "tablet", "token" to "good")) } catch (e: IOException) {
+            fail("the paired tablet was turned away after a restart ($e)"); return
+        }
+        assertEquals("true", again.hello["paired"])
+        again.close()
+        held.forEach { it.close() }
+    }
+
+    /** Only the most recent addresses are kept, newest first; what isn't an address in the store is passed over. */
+    @Test fun keptAddressesAreFewAndNewestFirst() {
+        val store = MemoryStore(listOf("", "not an address", "127.0.0.40"))
+        val s = server(store = store)
+        val n = LinkServer.MAX_KNOWN + 2
+        for (i in 0 until n) linkFrom("127.0.0.${20 + i}", s.localPort, mapOf("name" to "t$i", "token" to "good")).close()
+        assertEquals((n - 1 downTo n - LinkServer.MAX_KNOWN).map { "127.0.0.${20 + it}" }, store.kept)
+        linkFrom("127.0.0.${20 + n - 1}", s.localPort, mapOf("name" to "again", "token" to "good")).close()
+        assertEquals(LinkServer.MAX_KNOWN, store.kept.size)
     }
 
     /** A device that connects again to pair replaces its own oldest unpaired link instead of being refused. */
