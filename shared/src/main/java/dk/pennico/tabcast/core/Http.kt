@@ -16,6 +16,10 @@ object Http {
         "keep-alive", "expect", "cookie",
     )
 
+    /**
+     * Opens [url0], following up to 8 redirects by hand. [beforeHop] is called with each URL (the first one and every
+     * redirect target) before anything is sent to it; it may throw to stop the fetch there.
+     */
     fun open(
         url0: String,
         headers: Map<String, String>,
@@ -24,10 +28,12 @@ object Http {
         range: String? = null,
         connectTimeout: Int = 15_000,
         readTimeout: Int = 30_000,
+        beforeHop: ((String) -> Unit)? = null,
     ): Fetched {
         var url = url0
         val staticCookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
         for (hop in 0 until 8) {
+            beforeHop?.invoke(url)
             val conn = URL(url).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
             conn.connectTimeout = connectTimeout
