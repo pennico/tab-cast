@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Source this: `. tools/env.sh`. Sets up the build environment.
 #   - Local settings first: a git-ignored private/env.sh, if present (e.g. TABCAST_TOOLCHAIN, TABCAST_DEBUG_KEYSTORE,

@@ -4,9 +4,13 @@
 # (GitHub Pages: https://pennico.github.io/tab-cast-fdroid/repo). Both apps update themselves from it. See README
 # "Updates through F-Droid".
 #
-#   tools/publish-fdroid.sh             build + test the pair, sign the TV app, update the index, commit + push, check
-#                                       it is served
-#   tools/publish-fdroid.sh --dry-run   the same without push (repo left in build/fdroid-checkout for a look)
+#   tools/publish-fdroid.sh             tools/release.sh (needs a clean tree at the tag v<versionName>: tests, both
+#                                       release APKs, their checks), update the index, scan, commit + push, check it
+#                                       is served
+#   tools/publish-fdroid.sh --dry-run   the same without push (repo left in build/fdroid-checkout for a look). On a
+#                                       tree that is not the tag it runs tools/release.sh --untagged, with a warning.
+# Every run first resets build/fdroid-checkout to the published state (origin/main), so a dry run's local commit is
+# never pushed by a later run.
 #
 # Both apps are GPL-3.0-or-later with their source on GitHub (the tablet app bundles youtubedl-android, also GPL); the
 # repo's metadata links the source. An APK whose file is already in the repo is never replaced: a rebuild of the
@@ -21,7 +25,7 @@
 # fdroidserver: $FDROID (default: `fdroid` on the PATH). Commit author of the repo: $FDROID_GIT_NAME and
 # $FDROID_GIT_EMAIL. tools/env.sh may set all of these from a local, git-ignored private/env.sh.
 #
-# What goes to the public repo: the Tab Cast TV APK, the index, metadata/ (names and descriptions) and the icon. No
+# What goes to the public repo: the Tab Cast and Tab Cast TV APKs, the index, metadata/ (names and descriptions) and the icon. No
 # source, no host names or addresses, no logs. The last 3 versions of each app stay in repo/, older ones go to
 # archive/ (fdroid archive_older).
 set -euo pipefail
@@ -30,52 +34,50 @@ ROOT=$PWD
 DRY=0
 for a in "$@"; do case "$a" in --dry-run) DRY=1 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
 
+# shellcheck source=tools/env.sh
 . tools/env.sh
+ver=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+REL=dist/release
+if ! git diff --quiet HEAD -- || [ -n "$(git ls-files --others --exclude-standard)" ] || ! git tag --points-at HEAD | grep -qx "v$ver"; then
+    if [ $DRY = 0 ]; then
+        echo "publishing needs a clean tree at the tag v$ver (git status, git tag -a v$ver): refusing" >&2; exit 1
+    fi
+    echo "WARNING: dry run on a tree that is not exactly the tag v$ver: these APKs could never be published." >&2
+    REL=dist/release-untagged
+fi
+GIT_NAME=${FDROID_GIT_NAME:-pennico}
+GIT_EMAIL=${FDROID_GIT_EMAIL:-313404961+pennico@users.noreply.github.com}
 KEYDIR=${TABCAST_KEYDIR:?set TABCAST_KEYDIR to the folder with the release key files (see the top of this script)}
 FDROID=${FDROID:-$(command -v fdroid || echo fdroid)}
 REPO_SLUG=pennico/tab-cast-fdroid
 REPO_URL=https://pennico.github.io/tab-cast-fdroid/repo
 CHECKOUT=$ROOT/build/fdroid-checkout
-for f in tab-cast-release.p12.b64 fdroid-repo.p12.b64 release.env; do
+for f in fdroid-repo.p12.b64 release.env; do
     [ -s "$KEYDIR/$f" ] || { echo "missing $KEYDIR/$f (release keys not rendered yet?)" >&2; exit 1; }
 done
 [ -x "$FDROID" ] || { echo "fdroidserver not found at $FDROID" >&2; exit 1; }
 
+# The commit identity goes public with the repo: it must not match a private pattern (never printed).
+printf '%s\n%s\n' "$GIT_NAME" "$GIT_EMAIL" | scripts/scan-private.sh --stdin >/dev/null \
+    || { echo "FDROID_GIT_NAME/FDROID_GIT_EMAIL match a private pattern: refusing (use the public noreply identity)" >&2; exit 1; }
+
 tmp=$(mktemp -d); chmod 700 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
-base64 -d "$KEYDIR/tab-cast-release.p12.b64" > "$tmp/app.p12"
 base64 -d "$KEYDIR/fdroid-repo.p12.b64" > "$tmp/repo.p12"
-# release.env: two NAME=value lines, read without sourcing (no shell evaluation of the values).
-val() { sed -n "s/^$1=//p" "$KEYDIR/release.env" | head -n1; }
-export TABCAST_RELEASE_STORE="$tmp/app.p12"
-TABCAST_RELEASE_STORE_PASSWORD=$(val TABCAST_RELEASE_STORE_PASSWORD); export TABCAST_RELEASE_STORE_PASSWORD
-export TABCAST_RELEASE_KEY_ALIAS=tab-cast
-REPO_PW=$(val FDROID_REPO_STORE_PASSWORD)
-[ -n "$TABCAST_RELEASE_STORE_PASSWORD" ] && [ -n "$REPO_PW" ] || { echo "release.env lacks a password line" >&2; exit 1; }
+# release.env: NAME=value lines, read without sourcing (no shell evaluation of the values).
+REPO_PW=$(sed -n 's/^FDROID_REPO_STORE_PASSWORD=//p' "$KEYDIR/release.env" | head -n1)
+[ -n "$REPO_PW" ] || { echo "release.env lacks the FDROID_REPO_STORE_PASSWORD line" >&2; exit 1; }
 
-echo "== build + tests (debug pair: lint, unit, Robolectric) =="
-tools/build.sh --pair
-echo "== release build of Tab Cast TV =="
-./gradlew --no-daemon -q :tv:assembleRelease :app:assembleRelease
-APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
-rm -rf dist/release; mkdir -p dist/release
-for m in tv app; do
-    ver=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' "$m/build.gradle.kts")
-    code=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' "$m/build.gradle.kts")
-    case $m in app) id=dk.pennico.tabcast ;; tv) id=dk.pennico.tabcast.tv ;; esac
-    src="$m/build/outputs/apk/release/$m-release.apk"
-    [ -f "$src" ] || { echo "no signed $src (unsigned build?)" >&2; exit 1; }
-    "$APKSIGNER" verify "$src" >/dev/null
-    out="dist/release/${id}_${code}.apk"     # F-Droid's file naming
-    cp "$src" "$out"
-    echo "$out ($ver): $("$APKSIGNER" verify --print-certs "$src" | sed -n 's/.*SHA-256 digest: //p' | head -n1)"
-done
-
-(cd dist/release && sha256sum dk.pennico.tabcast*_*.apk > SHA256SUMS)
+# Tests, both release APKs from the tag, their checks and the APK scan (the app key is handled there).
+if [ "$REL" = dist/release ]; then tools/release.sh; else tools/release.sh --untagged; fi
 
 echo "== F-Droid repo =="
 git_gh() { git -c credential.helper= -c credential.helper='!gh auth git-credential' "$@"; }
-if [ -d "$CHECKOUT/.git" ]; then git_gh -C "$CHECKOUT" pull -q --ff-only
+if [ -d "$CHECKOUT/.git" ]; then
+    # Back to the published state: drops a dry run's local commit and any leftover files.
+    git_gh -C "$CHECKOUT" fetch -q origin main
+    git -C "$CHECKOUT" reset -q --hard origin/main
+    git -C "$CHECKOUT" clean -q -fdx
 else rm -rf "$CHECKOUT"; git_gh clone -q "https://github.com/$REPO_SLUG.git" "$CHECKOUT"; fi
 work="$tmp/fdroid"; mkdir -p "$work"
 for d in repo archive metadata; do mkdir -p "$CHECKOUT/$d"; cp -a "$CHECKOUT/$d" "$work/"; done
@@ -88,10 +90,14 @@ cla="$work/metadata/dk.pennico.tabcast/en-US/changelogs"
 for f in tools/fdroid/whatsnew/app-*.txt; do [ -e "$f" ] || continue; mkdir -p "$cla"; c=${f##*/app-}; cp "$f" "$cla/$c"; done
 cp tools/fdroid/icon.png "$work/tab-cast.png"   # repo_icon is relative to the fdroid work folder
 # Only APKs that aren't published yet are added; older ones are already in repo/ or archive/ from the checkout.
-for a in dist/release/dk.pennico.tabcast*_*.apk; do
-    n=${a##*/}
+# F-Droid's file naming: <applicationId>_<versionCode>.apk.
+new=
+for m in app tv; do
+    code=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' "$m/build.gradle.kts")
+    case $m in app) id=dk.pennico.tabcast; a=$REL/tab-cast-$ver.apk ;; tv) id=dk.pennico.tabcast.tv; a=$REL/tab-cast-tv-$ver.apk ;; esac
+    n=${id}_$code.apk
     if [ -e "$work/repo/$n" ] || [ -e "$work/archive/$n" ]; then echo "$n is already published: kept as it is"
-    else cp "$a" "$work/repo/"; echo "$n: new"; fi
+    else cp "$a" "$work/repo/$n"; new="$new ${n%.apk}"; echo "$n: new"; fi
 done
 cat > "$work/config.yml" <<CFG
 repo_url: $REPO_URL
@@ -132,10 +138,14 @@ if find "$CHECKOUT" -path "$CHECKOUT/.git" -prune -o \( -name '*.p12' -o -name '
     echo "key material in the checkout: refusing to commit" >&2; exit 1
 fi
 cp tools/fdroid/README-repo.md "$CHECKOUT/README.md"
+# The whole checkout as it will be public (text files; the APKs were scanned by tools/release.sh).
+scripts/scan-private.sh "$CHECKOUT" || { echo "private patterns in the F-Droid checkout: refusing to commit" >&2; exit 1; }
 git -C "$CHECKOUT" add -A
 if git -C "$CHECKOUT" diff --cached --quiet; then echo "repo unchanged"; else
-    vers=$(ls dist/release/ | sed 's/\.apk$//' | tr '\n' ' ')
-    git -C "$CHECKOUT" -c user.name="${FDROID_GIT_NAME:-Tab Cast publisher}" -c user.email="${FDROID_GIT_EMAIL:-noreply@invalid}" commit -q -m "Tab Cast release: $vers"
+    msg="Tab Cast release:${new:- index and metadata update}"
+    printf '%s\n' "$msg" | scripts/scan-private.sh --stdin >/dev/null \
+        || { echo "the commit message matches a private pattern: refusing" >&2; exit 1; }
+    git -C "$CHECKOUT" -c user.name="$GIT_NAME" -c user.email="$GIT_EMAIL" commit -q -m "$msg"
 fi
 echo
 echo "F-Droid repo address: $REPO_URL"
