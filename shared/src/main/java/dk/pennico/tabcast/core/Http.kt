@@ -99,6 +99,10 @@ object Prober {
         }
     }
 
+    /** The probe reached a file (a video or audio answer, no error), not a web page, a playlist or an error. */
+    fun answeredAsFile(info: StreamInfo): Boolean =
+        info.error == null && (info.httpStatus ?: 0) in 200..399 && (info.kind.isVideoFile || info.kind == Kind.AUDIO)
+
     private fun probeFile(url: String, kind: Kind, headers: Map<String, String>, cookies: (String) -> String?): StreamInfo {
         val f = Http.open(url, headers, cookies, range = "bytes=0-1023", connectTimeout = 8000, readTimeout = 8000)
         try {

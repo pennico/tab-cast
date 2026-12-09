@@ -272,6 +272,7 @@ class TvActivity : Activity() {
      */
     private fun replaceWebView(gone: WebView) {
         val url = gone.url?.takeIf { Urls.isHttp(it) }
+        catcher.dispose()
         (gone.parent as? android.view.ViewGroup)?.removeView(gone)
         try { gone.destroy() } catch (_: Throwable) {}
         web = WebView(this).apply { visibility = View.INVISIBLE }
@@ -368,6 +369,7 @@ class TvActivity : Activity() {
         filmPlayer.close(save = false)
         f?.cache?.close()
         player.release()
+        if (::catcher.isInitialized) catcher.dispose()
         (web.parent as? android.view.ViewGroup)?.removeView(web)
         if (!webDestroyed) web.destroy()
         scope.cancel()

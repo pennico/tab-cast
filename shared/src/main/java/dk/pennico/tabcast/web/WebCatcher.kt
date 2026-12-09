@@ -39,6 +39,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -98,6 +99,10 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         s.displayZoomControls = false
         s.setSupportMultipleWindows(false)
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        // Web pages only: no file:// or content:// URLs (the start page is HTML text, the apps' assets don't need it).
+        // The file-URL cross-access settings stay at their safe defaults (off).
+        s.allowFileAccess = false
+        s.allowContentAccess = false
         // "; wv" marks an app WebView; some sites then refuse logins or serve worse players. Look like Chrome.
         mobileUa = s.userAgentString.replace("; wv)", ")").replace(Regex("""\sVersion/\d+\.\d+"""), "")
         host.userAgentChanged(mobileUa)
@@ -109,8 +114,8 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         var listener = false
         try {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-                WebViewCompat.addWebMessageListener(web, "tabcast", setOf("*")) { _, message: WebMessageCompat, _: Uri, _, reply ->
-                    onMessage(message.data, reply)
+                WebViewCompat.addWebMessageListener(web, "tabcast", setOf("*")) { _, message: WebMessageCompat, sourceOrigin: Uri, isMainFrame, reply ->
+                    onMessage(message.data, reply, Source(sourceOrigin.toString(), isMainFrame))
                 }
                 listener = true
             }
@@ -129,14 +134,66 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
         reloadRules()
 
         try {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) &&
-                WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)) {
-                ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(object : ServiceWorkerClientCompat() {
-                    // Runs on a Chromium network thread, not tied to any WebView: same hook, never touches the WebView.
-                    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? = intercept(request, serviceWorker = true)
-                })
+            if (serviceWorkerHooks()) synchronized(WebCatcher) {
+                ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(serviceWorkerHook)
+                serviceWorkerOwner = serviceWorkerHook
             }
         } catch (t: Throwable) { AppLog.e("service worker interception", t) }
+    }
+
+    /**
+     * The process-wide service-worker hook. Runs on a Chromium network thread, not tied to any WebView: same hook as
+     * the page's, never touches the WebView. It holds its catcher weakly, so a closed screen isn't kept alive by it.
+     */
+    internal class ServiceWorkerHook(catcher: WebCatcher) : ServiceWorkerClientCompat() {
+        private val ref = WeakReference(catcher)
+        override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? =
+            ref.get()?.intercept(request, serviceWorker = true)
+    }
+
+    internal val serviceWorkerHook = ServiceWorkerHook(this)
+
+    @Volatile var disposed = false
+        private set
+
+    /**
+     * The screen is closing (or its WebView is being replaced): stop catching, drop the callbacks into it and the
+     * page scripts, and take the service-worker hook back if it is still this catcher's. Main thread, before
+     * WebView.destroy().
+     */
+    fun dispose() {
+        if (disposed) return
+        disposed = true
+        onChange = null; onPageTitle = null; onVideoState = null; onPageVideoProblem = null
+        main.removeCallbacksAndMessages(null)
+        pending = false
+        yt?.job?.cancel(); yt = null
+        frames.clear()
+        playingOrigin = null
+        ruleHandlers.forEach { try { it.remove() } catch (_: Throwable) {} }
+        ruleHandlers.clear()
+        try { injectHandler?.remove() } catch (_: Throwable) {}
+        injectHandler = null
+        synchronized(WebCatcher) {
+            if (serviceWorkerOwner === serviceWorkerHook) {
+                serviceWorkerOwner = null
+                try {
+                    if (serviceWorkerHooks()) ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(NoServiceWorkerHook)
+                } catch (t: Throwable) { AppLog.e("service worker interception", t) }
+            }
+        }
+    }
+
+    companion object {
+        /** The hook set on the process-wide service-worker controller last (it has one for all WebViews). */
+        private var serviceWorkerOwner: ServiceWorkerHook? = null
+
+        private fun serviceWorkerHooks() = WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)
+
+        private object NoServiceWorkerHook : ServiceWorkerClientCompat() {
+            override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? = null
+        }
     }
 
     fun applyUa(desktop: Boolean) {
@@ -228,7 +285,11 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
     @Volatile var playingOrigin: String? = null
         private set
 
-    private fun onMessage(data: String?, reply: JavaScriptReplyProxy?) {
+    /** Where a message came from, as the WebView reports it (null on the old JavaScript-interface path). */
+    private class Source(val origin: String, val isMainFrame: Boolean)
+
+    private fun onMessage(data: String?, reply: JavaScriptReplyProxy?, source: Source? = null) {
+        if (disposed) return
         if (data != null && data.contains("\"t\":\"state\"")) {
             try {
                 val o = org.json.JSONObject(data)
@@ -238,8 +299,10 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
                 }
             } catch (_: Exception) {}
         }
-        if (data != null && reply != null && (data.contains("\"t\":\"css?\"") || data.contains("\"t\":\"keys\""))) { cosmetic(data, reply); return }
-        val e = JsEvent.parse(data ?: return) ?: return
+        if (data != null && reply != null && (data.contains("\"t\":\"css?\"") || data.contains("\"t\":\"keys\""))) { cosmetic(data, reply, source); return }
+        val parsed = JsEvent.parse(data ?: return) ?: return
+        val e = if (source == null) parsed else parsed.fromSource(source.origin, source.isMainFrame, session.pageUrl)
+        // A frame's reply channel is kept under its real origin, so another frame can't take the page's.
         if (reply != null && e.frameUrl != null) frames[Urls.origin(e.frameUrl)] = reply
         if (e.type == "play" && e.frameUrl != null) playingOrigin = Urls.origin(e.frameUrl)
         if (e.type == "diag") {
@@ -256,13 +319,15 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
      * Element hiding: a frame asks for its CSS at document start ("css?"), and at Aggressive sends the classes/ids it
      * has ("keys") to get the generic rules that apply to them. Answered through the frame's own reply channel.
      */
-    private fun cosmetic(data: String, reply: JavaScriptReplyProxy) {
+    private fun cosmetic(data: String, reply: JavaScriptReplyProxy, source: Source?) {
         val eng = AdBlock.engine ?: return
         try {
             val o = JSONObject(data)
-            val frame = o.optString("frame")
-            val frameHost = o.optString("host").ifEmpty { Urls.host(frame) }
-            val level = if (o.optBoolean("top") && Urls.isHttp(frame)) host.adLevel(frame) else adLevel
+            val claimed = JsEvent(type = "css", frameUrl = o.optString("frame").ifEmpty { null }, top = o.optBoolean("top"))
+            val checked = if (source == null) claimed else claimed.fromSource(source.origin, source.isMainFrame, session.pageUrl)
+            val frame = checked.frameUrl ?: ""
+            val frameHost = (if (checked.frameUrl == claimed.frameUrl) o.optString("host") else "").ifEmpty { Urls.host(frame) }
+            val level = if (checked.top && Urls.isHttp(frame)) host.adLevel(frame) else adLevel
             if (level == Level.OFF || adPageFlags and FilterEngine.PAGE_ALLOWED != 0) return
             val sels = if (o.optString("t") == "css?") eng.specificSelectors(frameHost, level, adPageFlags)
             else {
@@ -307,7 +372,7 @@ class WebCatcher(private val ctx: Context, private val web: WebView, private val
      * network threads: it must not touch [web]. A failure here is logged and the request passes through untouched.
      */
     fun intercept(request: WebResourceRequest, serviceWorker: Boolean = false): WebResourceResponse? = try {
-        interceptImpl(request, serviceWorker)
+        if (disposed) null else interceptImpl(request, serviceWorker)
     } catch (t: Throwable) {
         if (interceptErrors.incrementAndGet() <= 5) AppLog.e("request hook failed (request passed through)", t)
         null

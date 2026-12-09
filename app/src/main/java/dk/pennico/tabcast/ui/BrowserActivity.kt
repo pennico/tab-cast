@@ -193,6 +193,7 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::catcher.isInitialized) catcher.dispose()
         (web.parent as? ViewGroup)?.removeView(web)
         if (!webDead) web.destroy()
         super.onDestroy()

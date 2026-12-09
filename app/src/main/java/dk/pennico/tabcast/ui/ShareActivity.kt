@@ -13,12 +13,16 @@ import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.cast.CastMedia
 import dk.pennico.tabcast.core.Classify
+import dk.pennico.tabcast.core.Kind
+import dk.pennico.tabcast.core.Prober
 import dk.pennico.tabcast.core.Urls
 import dk.pennico.tabcast.ytdlp.YtDlp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Share target "Cast to TV" (from Brave or any app): a direct video link is cast as is; a page goes to yt-dlp first;
@@ -110,6 +114,27 @@ class ShareActivity : AppCompatActivity() {
             castNow(gen, CastMedia(u, Classify.mimeFor(kind, u), emptyMap(), Urls.path(u).substringAfterLast('/'), null, null))
             return
         }
+        if (kind != null && (kind.isVideoFile || kind == Kind.AUDIO)) {
+            // A file link whose name looks like a piece of a stream: cast it when it answers like a whole file.
+            msg.text = "Checking the ${kind.label} link…"
+            job = lifecycleScope.launch {
+                val info = withContext(Dispatchers.IO) { Prober.probe(u, kind, emptyMap()) }
+                if (gen != generation) return@launch
+                if (Prober.answeredAsFile(info)) {
+                    msg.text = "Direct ${kind.label} link."
+                    castNow(gen, CastMedia(u, Classify.mimeFor(kind, u), emptyMap(), Urls.path(u).substringAfterLast('/'), null, null))
+                } else {
+                    AppLog.i("share: the link didn't answer like a file (${info.httpStatus ?: ""} ${info.error ?: info.kind})")
+                    resolve(gen, u)
+                }
+            }
+            return
+        }
+        resolve(gen, u)
+    }
+
+    /** Finds the video on a page link: yt-dlp, or the browser where yt-dlp can't. */
+    private fun resolve(gen: Int, u: String) {
         val rules = TabCastApp.prefs.rules().filter { it.matches(u) }
         val resolver = rules.firstOrNull { it.resolver != "auto" }?.resolver ?: "auto"
         if (resolver == "browser") { openBrowser(null); return }

@@ -52,6 +52,93 @@ class ClassifyTest {
         assertTrue(Classify.isSegmentUrl("https://h/v/1080/00042.mp4"))
         assertFalse(Classify.isSegmentUrl("https://h/v/BigBuckBunny.mp4"))
         assertFalse(Classify.isSegmentUrl("https://h/v/master.m3u8"))
+        assertTrue(Classify.isSegmentUrl("https://h/v/frag3.mp4"))
+        assertTrue(Classify.isSegmentUrl("https://h/v/chunk-0007.mp4"))
+        assertTrue(Classify.isSegmentUrl("https://h/v/seg-12-v1-a1.mp4"))
+        assertTrue(Classify.isSegmentUrl("https://h/v/video_init.mp4"))
+    }
+
+    /** Whole films whose names only look a bit like segments are still videos of their own. */
+    @Test fun wholeFilesWithSegmentLikeNames() {
+        for (n in listOf("Documentary_part1.mp4", "lecture-part-2.mp4", "chunk.mp4", "Fragments_of_time_2.mp4",
+            "segment_of_the_film-3.mp4", "film_initiation.mp4", "part1.mp4")) {
+            assertFalse(n, Classify.isSegmentUrl("https://cdn.example/v/$n"))
+        }
+        // Their request is taken as a candidate.
+        val s = CatchSession("https://site.example/watch")
+        assertTrue(s.onRequest("https://cdn.example/v/Documentary_part1.mp4", mapOf("Referer" to "https://site.example/watch")))
+        s.onJs(JsEvent("media", url = "https://cdn.example/v/lecture-part-2.mp4", via = "source", frameUrl = "https://site.example/watch", top = true))
+        assertEquals(setOf("https://cdn.example/v/Documentary_part1.mp4", "https://cdn.example/v/lecture-part-2.mp4"),
+            s.ranked().map { it.url }.toSet())
+    }
+
+    /** A frame of another origin that names the top page's URL is taken as itself: its promo stays an ad and loses. */
+    @Test fun frameCantPoseAsThePage() {
+        val page = "https://news.example/article"
+        fun run(source: String): List<Candidate> {
+            val s = CatchSession(page)
+            s.onJs(JsEvent.parse("""{"t":"media","url":"https://cdn.example/real.m3u8","via":"xhr","ct":"application/vnd.apple.mpegurl","frame":"$page","top":true}""")!!
+                .fromSource("https://news.example", true, page))
+            s.onJs(JsEvent.parse("""{"t":"play","url":"https://cdn2.example/promo.mp4","dur":600,"w":1280,"h":720,"frame":"$page","top":true}""")!!
+                .fromSource(source, false, page))
+            return s.ranked()
+        }
+        val r = run("https://ad.doubleclick.net")
+        assertEquals("https://cdn.example/real.m3u8", r[0].url)
+        val promo = r.single { it.url.endsWith("promo.mp4") }
+        assertTrue(promo.ad)
+        assertEquals("https://ad.doubleclick.net/", promo.frameUrl)
+    }
+
+    @Test fun frameFromSource() {
+        val page = "https://site.example/watch?v=1"
+        val e = JsEvent("play", frameUrl = "https://player.example/embed/7", top = true)
+        // Its own origin: the URL stays; it isn't the top page.
+        assertEquals(JsEvent("play", frameUrl = "https://player.example/embed/7", top = false), e.fromSource("https://player.example", false, page))
+        assertEquals("https://player.example/embed/7", e.fromSource("https://Player.example/", false, page).frameUrl)
+        // Another origin's URL: the frame is its origin.
+        assertEquals("https://evil.example/", e.fromSource("https://evil.example", false, page).frameUrl)
+        // The main frame is the top page even if it says otherwise.
+        assertTrue(JsEvent("page", frameUrl = page, top = false).fromSource("https://site.example", true, page).top)
+        // A sandboxed frame (opaque origin) keeps its URL, but not one of the top page's origin.
+        assertEquals("https://player.example/embed/7", e.fromSource("null", false, page).frameUrl)
+        assertNull(JsEvent("play", frameUrl = page, top = true).fromSource("null", false, page).frameUrl)
+    }
+
+    /** A shared file link that looks like a segment is cast when the probe reached a file. */
+    @Test fun probeAnsweredAsFile() {
+        assertTrue(Prober.answeredAsFile(StreamInfo(Kind.MP4, sizeBytes = 5_000_000, httpStatus = 206)))
+        assertTrue(Prober.answeredAsFile(StreamInfo(Kind.MP4, httpStatus = 200)))
+        assertFalse(Prober.answeredAsFile(StreamInfo(Kind.MP4, httpStatus = 404)))
+        assertFalse(Prober.answeredAsFile(StreamInfo(Kind.MP4, httpStatus = 200, error = "got a web page, not a video")))
+        assertFalse(Prober.answeredAsFile(StreamInfo(Kind.MP4, error = "IOException: refused")))
+        assertFalse(Prober.answeredAsFile(StreamInfo(Kind.HLS, httpStatus = 200)))
+    }
+
+    /** Several whole files of one item in one folder (sizes not known yet) are not hidden as pieces of one stream. */
+    @Test fun oneItemsFilesAreNotPieces() {
+        val page = "https://archive.example/details/film"
+        val s = CatchSession(page)
+        val base = "https://archive.example/download/film/"
+        for (n in listOf("film.mp4", "film_512kb.mp4", "film-hd.mp4")) {
+            s.onJs(JsEvent("media", url = base + n, via = "source", frameUrl = page, top = true))
+        }
+        s.onJs(JsEvent("media", url = "https://cdn.other.example/trailer/master.m3u8", via = "fetch", sniff = "hls", frameUrl = page, top = true))
+        assertEquals(4, s.ranked().size)
+        // Once a probe says they are small, they are pieces after all and the stream is listed alone.
+        for (n in listOf("film.mp4", "film_512kb.mp4", "film-hd.mp4")) s.updateInfo(base + n, StreamInfo(Kind.MP4, sizeBytes = 2_000_000))
+        assertEquals(listOf("https://cdn.other.example/trailer/master.m3u8"), s.ranked().map { it.url })
+    }
+
+    /** Files that differ only in a number are pieces even before a probe; big ones (episodes) are not, once probed. */
+    @Test fun numberedFilesArePieces() {
+        val page = "https://site.example/watch"
+        val s = CatchSession(page)
+        for (i in 1..3) s.onJs(JsEvent("media", url = "https://cdn.example/v/abc_00$i.mp4?t=1", via = "source", frameUrl = page, top = true))
+        s.onJs(JsEvent("media", url = "https://cdn.example/hls/master.m3u8", via = "fetch", sniff = "hls", frameUrl = page, top = true))
+        assertEquals(listOf("https://cdn.example/hls/master.m3u8"), s.ranked().map { it.url })
+        for (i in 1..3) s.updateInfo("https://cdn.example/v/abc_00$i.mp4?t=1", StreamInfo(Kind.MP4, sizeBytes = 900_000_000))
+        assertEquals(4, s.ranked().size)
     }
 
     @Test fun sniff() {

@@ -9,7 +9,8 @@ package dk.pennico.tabcast.core
  *
  * Rules for each `#EXT-X-STREAM-INF` (and `#EXT-X-I-FRAME-STREAM-INF`) variant, using its RESOLUTION, FRAME-RATE and
  * CODECS when present (a variant without the attribute passes that test):
- *  - height ≤ [Limits.maxHeight];
+ *  - the short side ≤ [Limits.maxHeight] and the long side ≤ 16/9 of it (1920 for 1080), so a portrait 1080x1920
+ *    passes like a landscape 1920x1080;
  *  - frame rate ≤ [Limits.maxFps];
  *  - video codec H.264 (avc1/avc3) when [Limits.h264Only].
  * If no video variant would remain, the rules are relaxed in the order codec, frame rate, height (then the smallest
@@ -20,7 +21,10 @@ object HlsFilter {
         override fun toString() = "≤${maxHeight}p, ≤$maxFps fps${if (h264Only) ", H.264" else ""}"
     }
 
-    data class Variant(val height: Int?, val fps: Double?, val codecs: List<String>, val bandwidth: Long?) {
+    data class Variant(val height: Int?, val fps: Double?, val codecs: List<String>, val bandwidth: Long?, val width: Int? = null) {
+        /** The size a "1080p" label means: the shorter side when both are known (a portrait 1080x1920 is 1080p). */
+        val shortSide: Int? get() = if (width != null && height != null) minOf(width, height) else height
+        val longSide: Int? get() = if (width != null && height != null) maxOf(width, height) else null
         val videoCodec: String? get() = codecs.firstOrNull { c -> videoPrefixes.any { c.startsWith(it) } }
         val isH264: Boolean get() = videoCodec.let { it == null || it.startsWith("avc1") || it.startsWith("avc3") }
     }
@@ -34,9 +38,11 @@ object HlsFilter {
 
     fun parseVariant(tagLine: String): Variant {
         val a = attr.findAll(tagLine.substringAfter(':')).associate { it.groupValues[1] to it.groupValues[2].trim('"') }
-        val h = a["RESOLUTION"]?.substringAfter('x', "")?.toIntOrNull()
+        val res = a["RESOLUTION"]
+        val h = res?.substringAfter('x', "")?.toIntOrNull()
+        val w = res?.substringBefore('x', "")?.toIntOrNull()
         return Variant(h, a["FRAME-RATE"]?.toDoubleOrNull(), a["CODECS"]?.split(',')?.map { it.trim().lowercase() }.orEmpty(),
-            a["BANDWIDTH"]?.toLongOrNull())
+            a["BANDWIDTH"]?.toLongOrNull(), w)
     }
 
     fun isMaster(text: String) = text.contains("#EXT-X-STREAM-INF")
@@ -67,8 +73,9 @@ object HlsFilter {
         val variants = entries.filter { it.v != null && !it.iframe }
         if (variants.isEmpty()) return Result(text, 0, 0, "no variants")
 
+        val maxLong = (limits.maxHeight * 16 + 8) / 9
         fun ok(v: Variant, codec: Boolean, fps: Boolean, height: Boolean) =
-            (!height || v.height == null || v.height <= limits.maxHeight) &&
+            (!height || ((v.shortSide ?: 0) <= limits.maxHeight && (v.longSide ?: 0) <= maxLong)) &&
                 (!fps || v.fps == null || v.fps <= limits.maxFps + 0.5) &&
                 (!codec || !limits.h264Only || v.isH264)
 
@@ -81,8 +88,8 @@ object HlsFilter {
             if (variants.any { ok(it.v!!, c, f, h) }) { keep = { v -> ok(v, c, f, h) }; how = note; break }
         }
         if (how.isEmpty() && variants.none { keep(it.v!!) }) {
-            val smallest = variants.minByOrNull { it.v!!.height ?: Int.MAX_VALUE }!!.v!!
-            keep = { v -> v.height == smallest.height }
+            val smallest = variants.minByOrNull { it.v!!.shortSide ?: Int.MAX_VALUE }!!.v!!
+            keep = { v -> v.shortSide == smallest.shortSide }
             how = " (all variants too big: kept the smallest)"
         }
         val out = StringBuilder()
@@ -94,7 +101,7 @@ object HlsFilter {
             for (l in e.lines) out.append(l).append('\n')
         }
         if (!text.endsWith("\n") && out.isNotEmpty()) out.setLength(out.length - 1)
-        val maxKept = variants.filter { keep(it.v!!) }.mapNotNull { it.v!!.height }.maxOrNull()
+        val maxKept = variants.filter { keep(it.v!!) }.mapNotNull { it.v!!.shortSide }.maxOrNull()
         return Result(out.toString(), kept, dropped,
             "kept $kept of ${kept + dropped} variants ($limits)$how${maxKept?.let { ", best ${it}p" } ?: ""}")
     }

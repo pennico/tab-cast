@@ -62,4 +62,28 @@ class HlsFilterTest {
         assertFalse(HlsFilter.filter("#EXTM3U\n#EXTINF:10,\nseg.ts\n", HlsFilter.Limits()).changed)
         assertFalse(HlsFilter.filter("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n", HlsFilter.Limits()).changed)
     }
+
+    /** A vertical ladder (phone videos, shorts) is limited by its short side like the same ladder in landscape. */
+    @Test fun portraitVideosAreLimitedByTheirShortSide() {
+        fun ladder(portrait: Boolean) = "#EXTM3U\n" + listOf(360 to 640, 720 to 1280, 1080 to 1920, 1440 to 2560).joinToString("") { (s, l) ->
+            (if (portrait) inf(1, "avc1.64002A", s, l, 30, "a") else inf(1, "avc1.64002A", l, s, 30, "a")) + "\nhttps://x/$s.m3u8\n"
+        }
+        val portrait = HlsFilter.filter(ladder(true), HlsFilter.Limits())
+        val landscape = HlsFilter.filter(ladder(false), HlsFilter.Limits())
+        assertEquals(3, portrait.kept)
+        assertEquals(landscape.kept, portrait.kept)
+        assertEquals(listOf("https://x/360.m3u8", "https://x/720.m3u8", "https://x/1080.m3u8"),
+            portrait.text.lines().filter { it.startsWith("https://") })
+        assertTrue(portrait.note, portrait.note.endsWith("best 1080p"))
+        // A 720p limit keeps 720x1280 but not 1080x1920.
+        assertEquals(2, HlsFilter.filter(ladder(true), HlsFilter.Limits(720)).kept)
+        // A very wide picture is too big even when its short side fits.
+        val wide = "#EXTM3U\n" + inf(1, "avc1.64002A", 3840, 1080, 30, "a") + "\nhttps://x/wide.m3u8\n" +
+            inf(1, "avc1.64002A", 1920, 1080, 30, "a") + "\nhttps://x/hd.m3u8\n"
+        assertEquals(listOf("https://x/hd.m3u8"), HlsFilter.filter(wide, HlsFilter.Limits()).text.lines().filter { it.startsWith("https://") })
+        // The Cast list labels the portrait stream by its short side too.
+        assertEquals(1440, Manifests.parseHls(ladder(true), "https://x/master.m3u8").maxHeight)
+        val kept = Manifests.parseHls(portrait.text, "https://x/master.m3u8")
+        assertEquals(1080, kept.maxHeight)
+    }
 }

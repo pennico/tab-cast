@@ -49,7 +49,9 @@ object Manifests {
                 l.startsWith("#EXT-X-STREAM-INF") -> {
                     master = true; variants++
                     val a = attrs(l)
-                    a["RESOLUTION"]?.substringAfter('x')?.toIntOrNull()?.let { h -> maxH = maxOf(maxH ?: 0, h) }
+                    // The label and score use the short side: a portrait 1080x1920 stream is "1080p", not "1920p".
+                    a["RESOLUTION"]?.let { r -> HlsFilter.parseVariant("#EXT-X-STREAM-INF:RESOLUTION=$r").shortSide }
+                        ?.let { h -> maxH = maxOf(maxH ?: 0, h) }
                     val codecs = a["CODECS"]
                     if (a["RESOLUTION"] != null || codecs == null || codecs.split(',').any { !it.trim().startsWith("mp4a") && !it.trim().startsWith("ac-3") && !it.trim().startsWith("ec-3") && !it.trim().startsWith("opus") }) allAudio = false
                     pendingBw = a["BANDWIDTH"]?.toLongOrNull() ?: 0L

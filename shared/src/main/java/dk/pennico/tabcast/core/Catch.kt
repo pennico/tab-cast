@@ -94,6 +94,25 @@ data class JsEvent(
     val poster: String? = null,
     val iframes: List<String> = emptyList(),
 ) {
+    /**
+     * This event with its frame as the WebView reports it, not as the page script wrote it: [isMainFrame] decides
+     * [top], and a frame may only name a URL of its own [sourceOrigin]. A frame that names another origin's URL (an ad
+     * frame posing as the page) is reported as its own origin. An opaque origin ("null": a sandboxed frame) can't be
+     * checked; it keeps its URL unless that claims the top page's origin, which it can't have.
+     */
+    fun fromSource(sourceOrigin: String, isMainFrame: Boolean, pageUrl: String): JsEvent {
+        val claimed = frameUrl
+        val frame = when {
+            Urls.isHttp(sourceOrigin) ->
+                if (claimed != null && Urls.origin(claimed).equals(sourceOrigin.trimEnd('/'), ignoreCase = true)) claimed
+                else sourceOrigin.trimEnd('/') + "/"
+            isMainFrame -> claimed
+            claimed != null && Urls.isHttp(claimed) && !Urls.origin(claimed).equals(Urls.origin(pageUrl), ignoreCase = true) -> claimed
+            else -> null
+        }
+        return if (frame == claimed && top == isMainFrame) this else copy(frameUrl = frame, top = isMainFrame)
+    }
+
     companion object {
         fun parse(json: String): JsEvent? = try {
             val o = JSONObject(json)
@@ -299,20 +318,34 @@ class CatchSession(val pageUrl: String, private val rules: List<SiteRule> = empt
     fun ranked(): List<Candidate> = synchronized(lock) {
         val variants = HashSet<String>()
         for (c in cands.values) c.info?.variantUrls?.forEach { variants += it; variants += it.substringBefore('?') }
-        // Several files from one folder are pieces of one stream (Vimeo, some CDNs), not videos of their own.
+        // Several small files from one folder are pieces of one stream (Vimeo, some CDNs), not videos of their own.
+        // Before a probe gave the sizes, only names that differ in nothing but a number (v_001.mp4, v_002.mp4,
+        // v_003.mp4) count: one item's whole files (film.mp4, film_512kb.mp4, film-hd.mp4) stay listed.
         val dirCount = HashMap<String, Int>()
+        val patternCount = HashMap<String, Int>()
         for (c in cands.values) if (c.kind.isVideoFile && !c.fromPlaying) {
             val dir = c.url.substringBefore('?').substringBeforeLast('/')
             dirCount[dir] = (dirCount[dir] ?: 0) + 1
+            numberPattern(c.url)?.let { patternCount[it] = (patternCount[it] ?: 0) + 1 }
         }
         val all = cands.values.map { c ->
             val v = c.kind == Kind.HLS && c.info?.isMaster != true && (c.url in variants || c.url.substringBefore('?') in variants)
-            val piece = c.kind.isVideoFile && !c.fromPlaying && (c.info?.sizeBytes ?: 0L) < 20_000_000L &&
-                (dirCount[c.url.substringBefore('?').substringBeforeLast('/')] ?: 0) >= 3
+            val size = c.info?.sizeBytes?.takeIf { it > 0 }
+            val piece = c.kind.isVideoFile && !c.fromPlaying && (size ?: 0L) < 20_000_000L &&
+                ((size != null && (dirCount[c.url.substringBefore('?').substringBeforeLast('/')] ?: 0) >= 3) ||
+                    (numberPattern(c.url)?.let { patternCount[it] } ?: 0) >= 3)
             if (v != c.variantOfMaster || (piece && !c.segmentLike)) c.copy(variantOfMaster = v, segmentLike = c.segmentLike || piece) else c
         }.sortedByDescending { it.score() }
         val good = all.filter { !it.segmentLike }
         if (good.isEmpty()) all else good
+    }
+
+    /** The URL's path with every number replaced, or null when its file name has no number. */
+    private fun numberPattern(url: String): String? {
+        val path = url.substringBefore('?')
+        val name = path.substringAfterLast('/')
+        if (name.none { it.isDigit() }) return null
+        return path.substringBeforeLast('/') + "/" + name.replace(digits, "#")
     }
 
     fun get(url: String): Candidate? = synchronized(lock) { cands[url] }
@@ -329,6 +362,7 @@ class CatchSession(val pageUrl: String, private val rules: List<SiteRule> = empt
     fun playingFrame(): String? = synchronized(lock) { lastPlayFrame }
 
     companion object {
+        private val digits = Regex("""\d+""")
         private val dropReplay = setOf(
             "range", "accept-encoding", "cookie", "connection", "host", "upgrade-insecure-requests", "accept",
             "content-length", "content-type", "dnt", "x-requested-with", "priority",
