@@ -20,6 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewCompat
 import dk.pennico.tabcast.AppLog
 import dk.pennico.tabcast.BuildConfig
+import dk.pennico.tabcast.LicencesActivity
 import dk.pennico.tabcast.TabCastApp
 import dk.pennico.tabcast.core.SiteRules
 import dk.pennico.tabcast.core.adblock.FilterEngine
@@ -185,8 +186,11 @@ class SettingsActivity : AppCompatActivity() {
 
             addView(header("Help"))
             addView(button("Show log", outlined = true) { startActivity(Intent(this@SettingsActivity, LogActivity::class.java)) })
+            addView(button(LicencesActivity.TITLE, outlined = true) { LicencesActivity.open(this@SettingsActivity) })
             addView(text("Tab Cast ${BuildConfig.VERSION_NAME} · WebView ${WebViewCompat.getCurrentWebViewPackage(this@SettingsActivity)?.versionName ?: "?"}\n" +
-                "Casting: FCast sender SDK (FUTO, MIT). yt-dlp (Unlicense) via youtubedl-android (GPL-3.0), Python (PSF).\n" +
+                "Tab Cast is free software, GPL-3.0-or-later. Source code: https://github.com/pennico/tab-cast\n" +
+                "It uses the FCast sender SDK (FUTO), yt-dlp with Python and youtubedl-android, and other free libraries: " +
+                "their licences are under \"${LicencesActivity.TITLE}\".\n" +
                 AdBlock.ATTRIBUTION + "\n" +
                 "DRM services (Netflix, Prime Video, DRTV, RaiPlay…) can't be cast this way: use their TV apps.", 13f))
         }

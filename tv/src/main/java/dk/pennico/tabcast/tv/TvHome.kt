@@ -16,6 +16,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.VisibleForTesting
+import dk.pennico.tabcast.LicencesActivity
 import dk.pennico.tabcast.core.Urls
 import dk.pennico.tabcast.link.Pairing
 import dk.pennico.tabcast.look.Look
@@ -27,7 +28,7 @@ import kotlin.math.roundToInt
 
 /**
  * The TV's start screen (0.6, the look of shared `Look`): a grey top bar with the LCD (ready / tablet connected) and
- * the web remote's address, a sidebar (Sites · Recent · Test videos, the paired devices, updates) and a striped list
+ * the web remote's address, a sidebar (Sites · Recent · Test videos, the paired devices, updates, licences) and a striped list
  * the D-pad moves through, the blue row being the focus. OK opens a page; holding OK removes it from Sites or Recent.
  * Sized for the TV's 960x540 dp.
  */
@@ -112,6 +113,7 @@ class TvHome(
             addView(updateLine)
             // 0.6.1: signs the TV's browser out of every site (also logins the tablet sent with a page).
             addView(sideItem("Forget logins…", dim = true) { onForgetLogins() })
+            addView(sideItem(LicencesActivity.TITLE, dim = true) { LicencesActivity.open(a) }.apply { maxLines = 2 })
         }
         val sideScroll = ScrollView(a).apply { background = Look.sidebar(a); addView(side); isFocusable = false }
 

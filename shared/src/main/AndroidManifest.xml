@@ -3,4 +3,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- AdBlock: the weekly list update waits for an unmetered network. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application>
+        <!-- Both apps' "Licences and source code" page (tablet Settings › Help, the TV's start screen). -->
+        <activity android:name="dk.pennico.tabcast.LicencesActivity" android:exported="false"
+            android:label="Licences and source code" />
+    </application>
 </manifest>
