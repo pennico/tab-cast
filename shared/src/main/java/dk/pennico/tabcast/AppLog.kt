@@ -32,14 +32,17 @@ object AppLog {
     private const val MAX_FILE = 2_000_000L
     /** Report folders kept in `files/reports/` (the oldest go first). */
     const val KEEP_REPORTS = 10
+    /** The reports folder's name, next to the log file. */
+    internal const val REPORTS = "reports"
     private val ring = ArrayDeque<String>()
     private var writer: LogWriter? = null
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
 
     /**
      * Keep full web addresses (query strings and fragments) in the log. Off by default; the apps persist it. Turning
-     * it off also removes them from the lines already in the ring, and from the log file and the moved-aside one
-     * (the writer rewrites them after the lines queued so far).
+     * it off also removes them from the lines already in the ring, and from the log file, the moved-aside one and the
+     * saved reports (the writer rewrites them after the lines queued so far). Files from before this switch existed
+     * get the same rewrite once, at the first start with the switch off.
      */
     @Volatile var detailed = false
         set(v) {
@@ -94,7 +97,9 @@ object AppLog {
 
     /**
      * [e]'s stack trace, at most about [max] characters. A longer one keeps every exception of the cause chain (its
-     * class, message and first [frames] frames), so the cause at the end is never cut off for the wrapper's frames.
+     * class, message and first [frames] frames, fewer when that is still too long), so the cause at the end is never
+     * cut off for the wrapper's frames. Messages are already without full web addresses unless [detailed], and a cut
+     * that is still needed falls between lines, never inside one.
      */
     internal fun crashText(e: Throwable, max: Int = 4000, frames: Int = 15): String {
         val full = e.stackTraceToString()
@@ -103,6 +108,20 @@ object AppLog {
         val seen = java.util.IdentityHashMap<Throwable, Unit>()
         var c: Throwable? = e
         while (c != null && seen.put(c, Unit) == null && chain.size < 1000) { chain.add(c); c = c.cause }
+        var s = ""
+        for (n in listOf(frames, 8, 4, 1).filter { it <= frames }.distinct()) {
+            s = condensed(chain, n)
+            if (s.length <= max) return s
+        }
+        // Still too long (a very deep chain): the outer start and the root cause at the end, cut between lines.
+        val half = max / 2
+        val headEnd = s.lastIndexOf('\n', half).let { if (it > 0) it else half }
+        val tailStart = s.indexOf('\n', s.length - half).let { if (it >= 0) it + 1 else s.length - half }
+        return s.substring(0, headEnd) + "\n…\n" + s.substring(tailStart)
+    }
+
+    /** Each exception of [chain] as its class and message and its first [frames] frames (the middle of a long chain left out). */
+    private fun condensed(chain: List<Throwable>, frames: Int): String {
         val b = StringBuilder()
         for ((n, x) in chain.withIndex()) {
             if (chain.size > 20 && n in 10 until chain.size - 10) {
@@ -110,20 +129,22 @@ object AppLog {
                 continue
             }
             if (n > 0) b.append("Caused by: ")
-            b.append(x.toString().take(500)).append('\n')
+            b.append(scrub(x.toString()).take(500).replace('\n', ' ')).append('\n')
             val st = x.stackTrace
             for (f in st.take(frames)) b.append("\tat ").append(f).append('\n')
             if (st.size > frames) b.append("\t... ").append(st.size - frames).append(" more\n")
         }
-        val s = b.toString().trimEnd()
-        // Still too long (a very deep chain): the outer start and the root cause at the end.
-        return if (s.length <= max) s else s.take(max / 2) + "\n…\n" + s.takeLast(max / 2)
+        return b.toString().trimEnd()
     }
 
-    /** Logs to [file] from now on (also tests). */
+    /**
+     * Logs to [file] from now on (also tests). The first start on these files (no `<name>.redacted` beside them) also
+     * rewrites what older versions wrote there with full addresses, unless the log is detailed when the writer gets to it.
+     */
     internal fun start(file: File, maxBytes: Long = MAX_FILE) {
         val w = LogWriter(file, maxBytes)
         synchronized(this) { writer?.stop(); writer = w }
+        w.redactOnce { detailed }
         w.start()
     }
 
@@ -183,7 +204,7 @@ object AppLog {
      * report folders kept.
      */
     fun newReportDir(ctx: Context): File {
-        val base = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "reports")
+        val base = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, REPORTS)
         val dir = File(base, SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date()))
         dir.mkdirs()
         pruneReports(base, KEEP_REPORTS, keep = dir)
@@ -229,6 +250,7 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
 
     private object Clear
     private object Redact
+    private class RedactOnce(val skip: () -> Boolean)
     private object Stop
     private class Flush { val done = CountDownLatch(1) }
 
@@ -243,10 +265,19 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
     fun clear() { if (!queue.offer(Clear)) queue.offer(Clear, 1, TimeUnit.SECONDS) }
 
     /**
-     * Rewrites the file and the moved-aside one without the query strings and fragments of web addresses
-     * ([AppLog.redact]), after the lines queued so far.
+     * Rewrites the file, the moved-aside one and the reports beside them (every `.txt` in `reports/`) without the
+     * query strings and fragments of web addresses ([AppLog.redact]), after the lines queued so far.
      */
     fun redactFiles() { if (!queue.offer(Redact)) queue.offer(Redact, 1, TimeUnit.SECONDS) }
+
+    /**
+     * [redactFiles] once for these files: only when they were never rewritten ([marker] missing) and [skip] says no
+     * when the writer gets to it (the log is not detailed then).
+     */
+    fun redactOnce(skip: () -> Boolean) { val r = RedactOnce(skip); if (!queue.offer(r)) queue.offer(r, 1, TimeUnit.SECONDS) }
+
+    /** Says these files (and the reports) no longer hold what older versions wrote with full addresses. */
+    val marker = File(file.parentFile, file.name.removeSuffix(".log") + ".redacted")
 
     fun flush(timeoutMs: Long): Boolean {
         val f = Flush()
@@ -298,14 +329,20 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
                 oldFile().delete()
                 size = 0
             }
-            Redact -> {
-                close(flushOnly = false)
-                redactFile(oldFile())
-                redactFile(file)
-                size = file.length()
-            }
+            Redact -> redactAll()
+            is RedactOnce -> if (!marker.exists() && !item.skip()) redactAll()
             is Flush -> { noteGap(); close(flushOnly = true); item.done.countDown() }
         }
+    }
+
+    private fun redactAll() {
+        close(flushOnly = false)
+        redactFile(oldFile())
+        redactFile(file)
+        size = file.length()
+        File(file.parentFile, AppLog.REPORTS).walkTopDown().filter { it.isFile && it.name.endsWith(".txt") }
+            .toList().forEach { redactFile(it) }
+        try { marker.writeText("") } catch (_: Exception) {}
     }
 
     /** Rewrites [f] line by line through [AppLog.redact] (a new file, then renamed); deletes it when that fails. */

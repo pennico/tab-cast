@@ -193,6 +193,43 @@ class AppLogTest {
         assertTrue(f.readText(), f.readText().contains("Caused by: java.lang.NullPointerException: the real bug"))
     }
 
+    /** About [len]-character frames, as player, browser and coroutine code has. */
+    private fun longFrames(n: Int, len: Int = 120) = Array(n) {
+        val cls = "androidx.media3.exoplayer.source.chunk." + "Long".repeat((len - 70) / 4) + "Loader"
+        StackTraceElement(cls, "load$it", "Loader.java", 1000 + it)
+    }
+
+    @Test fun aLongCrashWithLongFramesKeepsTheRootCauseAndNoQuery() {
+        val url = "https://cdn.example.com/v/seg12.ts?token=secret7" + "&sig=" + "s".repeat(300)
+        val root = java.io.IOException("Response 403 for $url").apply { stackTrace = longFrames(40) }
+        val middle = RuntimeException("dispatch failed", root).apply { stackTrace = longFrames(40) }
+        val crash = IllegalStateException("playback failed", middle).apply { stackTrace = longFrames(40) }
+        val text = AppLog.crashText(crash)
+        assertTrue(text.length.toString(), text.length <= 4_010)
+        assertTrue(text, text.contains("Caused by: java.io.IOException: Response 403 for https://cdn.example.com/v/seg12.ts?…"))
+        assertTrue(text, text.startsWith("java.lang.IllegalStateException: playback failed"))
+        val logged = AppLog.scrub(text)
+        assertFalse(logged, logged.contains("secret7"))
+        assertFalse(logged, logged.contains("token="))
+        assertFalse(logged, logged.contains("sig="))
+    }
+
+    @Test fun aVeryDeepChainWithLongMessagesIsCutBetweenLines() {
+        var t: Throwable = java.io.IOException("the root at https://cdn.example.com/r.m3u8?token=secret8" + "&x=1".repeat(120))
+            .apply { stackTrace = longFrames(30) }
+        repeat(40) { t = RuntimeException("wrap $it at https://cdn.example.com/w$it.m3u8?token=secret9" + "&y=2".repeat(110), t)
+            .apply { stackTrace = longFrames(30) } }
+        val text = AppLog.crashText(t)
+        assertTrue(text.length.toString(), text.length <= 4_010)
+        val lines = text.lines()
+        // Every line is whole: a header, a frame, a "more"/"left out" note or the cut mark.
+        for (l in lines) assertTrue(l, l.startsWith("java.") || l.startsWith("Caused by: ") || l.startsWith("\tat ") ||
+            l.startsWith("\t... ") || l.startsWith("... ") || l == "…")
+        assertTrue(text, lines.contains("…"))
+        assertTrue(text, lines.any { it.startsWith("Caused by: java.io.IOException: the root at https://cdn.example.com/r.m3u8?…") })
+        assertFalse(text, AppLog.scrub(text).contains("secret"))
+    }
+
     @Test fun aShortCrashKeepsItsWholeStack() {
         val frame = StackTraceElement("dk.pennico.tabcast.tv.Player", "start", "Player.kt", 42)
         val e = IllegalStateException("short", NullPointerException("inner").apply { stackTrace = arrayOf(frame) })
@@ -242,6 +279,65 @@ class AppLogTest {
         assertEquals("queued https://cdn.example.com/late.m3u8?…", f.readLines()[before.second])
         assertEquals("after", f.readLines().last())
         assertFalse(File(tmp.root, "p.log.tmp").exists())
+    }
+
+    @Test fun turningTheDetailedLogOffAlsoRewritesTheSavedReports() {
+        val f = File(tmp.root, "t.log")
+        val report = File(tmp.root, "reports/20261201-120000/tablet.txt").apply { parentFile!!.mkdirs() }
+        report.writeText("what failed: it stopped\n--- log ---\ncast to https://cdn.example.com/v.m3u8?token=secret10")
+        val tv = File(report.parentFile, "tv.txt").apply { writeText("film https://tv.example/f.mp4#t=secret11\n") }
+        val w = LogWriter(f, 100_000)
+        w.add("line")
+        w.redactFiles()
+        w.drain()
+        assertEquals(listOf("what failed: it stopped", "--- log ---", "cast to https://cdn.example.com/v.m3u8?…"),
+            report.readLines())
+        assertEquals(listOf("film https://tv.example/f.mp4#…"), tv.readLines())
+    }
+
+    @Test fun filesFromBeforeTheSwitchAreRewrittenOnceAtTheFirstStart() {
+        val f = File(tmp.root, "u.log").apply { writeText("cast to https://cdn.example.com/a.m3u8?token=secret12\n") }
+        val old = File(tmp.root, "u.old.log").apply { writeText("cast to https://cdn.example.com/b.m3u8?token=secret13\n") }
+        val report = File(tmp.root, "reports/20261101-120000/tablet.txt").apply { parentFile!!.mkdirs() }
+        report.writeText("https://cdn.example.com/c.m3u8?token=secret14\n")
+        val w = LogWriter(f, 100_000)
+        w.redactOnce { false }
+        w.add("fresh")
+        w.drain()
+        assertEquals(listOf("cast to https://cdn.example.com/a.m3u8?…", "fresh"), f.readLines())
+        assertEquals(listOf("cast to https://cdn.example.com/b.m3u8?…"), old.readLines())
+        assertEquals(listOf("https://cdn.example.com/c.m3u8?…"), report.readLines())
+        assertTrue(w.marker.exists())
+
+        // Once: a later start leaves lines written while the log was detailed alone.
+        f.appendText("detailed https://cdn.example.com/d.m3u8?token=kept\n")
+        val w2 = LogWriter(f, 100_000)
+        w2.redactOnce { false }
+        w2.drain()
+        assertTrue(f.readText().contains("token=kept"))
+    }
+
+    @Test fun theFirstStartRewriteWaitsWhileTheLogIsDetailed() {
+        val f = File(tmp.root, "v.log").apply { writeText("cast to https://cdn.example.com/a.m3u8?token=kept2\n") }
+        val w = LogWriter(f, 100_000)
+        w.redactOnce { true }
+        w.drain()
+        assertTrue(f.readText().contains("token=kept2"))
+        assertFalse(w.marker.exists()) // the next start with the switch off does it
+        val w2 = LogWriter(f, 100_000)
+        w2.redactOnce { false }
+        w2.drain()
+        assertFalse(f.readText().contains("token="))
+    }
+
+    @Test fun appLogRewritesTheFilesOfAnOlderVersionAtItsStart() {
+        val f = File(tmp.root, "w.log").apply { writeText("cast to https://cdn.example.com/a.m3u8?token=secret15\n") }
+        AppLog.start(f)
+        AppLog.i("started")
+        assertTrue(AppLog.flush(5_000))
+        val lines = f.readLines()
+        assertEquals("cast to https://cdn.example.com/a.m3u8?…", lines[0])
+        assertTrue(lines[1], lines[1].endsWith("  started"))
     }
 
     @Test fun turningTheDetailedLogOffReachesTheAppLogFile() {
