@@ -1,5 +1,178 @@
 # Changelog
 
+## 0.6.1 (2026-12-10, both apps): safer on the Wi-Fi, steadier films and mirroring, Check for updates on the TV
+
+Tab Cast for Mac: unchanged (0.6.0). Tablet versionCode 20, Tab Cast TV versionCode 18.
+
+**Upgrading.** 0.6.1 installs over 0.6.0 (both release-signed; the apps offer it themselves). After **any** uninstall
+of the tablet app (for example to move from a debug build to a release build), Android forgets the adb grants: apply
+again the ones you use (the capture dialog skip and the dimming overlay for Mirror screen, folder access for
+same-name subtitle files):
+
+```sh
+adb shell appops set dk.pennico.tabcast PROJECT_MEDIA allow
+adb shell appops set dk.pennico.tabcast SYSTEM_ALERT_WINDOW allow
+adb shell appops set --uid dk.pennico.tabcast MANAGE_EXTERNAL_STORAGE allow
+```
+
+Undo: the same lines with `default` instead of `allow`. An uninstall also loses pairing and settings, and "Install
+unknown apps" for the self-update (Android asks again).
+
+### Tab Cast TV
+
+1. **Check for updates works.** In 0.6.0 the start screen's button did nothing when no update was known. Now it
+   checks and says "Looking for an update…", then "Tab Cast TV x is up to date" or offers the update. Pressed during
+   the daily check, it waits for that check's answer. The web remote's button moved into its new **This TV** card.
+2. **Forget logins on this TV**: on the start screen ("Forget logins…", after a yes) and in the web remote's This TV
+   card (paired devices only). It signs the TV's browser out of every site: cookies, stored site data, form data and
+   HTTP logins. Logins the tablet sends ("Open on the TV with my login") now expire after 30 days.
+3. **The TV may sleep on the start screen.** The screen is kept on only while a page, video, film or mirrored screen
+   shows, so the TV's screensaver or sleep starts after its own timeout. The link to the tablet and the web remote
+   stay open meanwhile: a cast wakes the screen and brings Tab Cast TV to the front. If Android doesn't let it come to
+   the front, the tablet says "Tab Cast TV isn't open on the TV: open it there, then cast again". New permission
+   `WAKE_LOCK` (a 5 s screen wake for such a cast).
+4. **Web remote: film and mirror controls.** While a film plays or a screen is mirrored, the page buttons go away and
+   the remote shows Vol −/+ and one Stop ("Stop the film" / "Stop mirroring"); a film adds Sound and Subtitles
+   selects (Subtitles has Off; tracks the TV can't play are greyed out). Mirroring shows "Showing the tablet's screen"
+   (or the Mac's). The selects follow the TV: a track it turns down jumps back.
+5. **Films keep playing when the page renderer dies.** If Android ends the TV browser's renderer during a film,
+   mirroring or the TV player, a new browser view takes its place and the picture goes on; Back reloads the lost page.
+6. **A subtitle file chosen during a film no longer restarts it**: the position, a pause and the chosen sound track
+   are kept. The same film cast again from a restarted tablet app plays on without a reload when its subtitles are the
+   same; if the new subtitles can't be fetched, the TV says so and keeps the old ones.
+7. Notes on the start screen sit in the bottom bar, never over a button. The TV's data is excluded from cloud backup
+   and device transfer.
+
+### Tablet
+
+1. **Check for updates**: ⋮ menu or sidebar › Check for updates opens Settings › Updates and checks; the TV remote's
+   "Check the TV for updates" asks the TV (nothing installs until someone presses Update).
+2. **Links to other apps only after a tap.** A page can open another app (store, maps, …) only from the main page,
+   after your tap (or a redirect that tap started, within 5 s), and only after "Open in <app>?"; never into Tab Cast
+   itself, and one question at a time. Addresses handed in by other apps must be web addresses (http/https).
+3. **A page that crashes no longer loops.** After a renderer crash, or a second loss within a minute, the browser shows
+   "The page closed the browser" with Reload instead of reopening the page again and again. The page is paused while
+   Tab Cast is in the background (not during full-screen video).
+4. **Cast to TV from other apps**: a video link opened with Tab Cast asks "Cast this video to the TV?" first (a share
+   still casts at once). `file:` links are no longer taken (apps send `content:` links; Cast a file is unchanged).
+5. **A moved TV is taken only by its name.** When the saved TV isn't at its address, a found device with the same
+   name is used; any other one is offered with "Your TV wasn't found at its address … use it?", and No keeps the saved
+   TV. The first-run scan saves a TV without asking only when exactly one answered.
+6. **An unreachable TV no longer holds the tablet for days.** During a cast to a TV that can't be reached, the wake and
+   Wi-Fi locks go after 10 min (back when the TV answers), reconnects slow down to minutes, and the cast ends after
+   2 h when the TV refuses the connection (Tab Cast TV not running) or 6 h otherwise, with a notification. This holds
+   for FCast and Chromecast casts too.
+7. An unused link to Tab Cast TV (no page open on it, no remote, no mirroring) closes after 60 s and reconnects when
+   needed. Stop during "Sending…" leaves nothing behind (no relay, no error, no question), and a cast that fails during
+   set-up ends at once.
+8. **TV remote**: tracks marked "can't play here" are greyed out, and a tap explains and offers "Choose a subtitle
+   file"; while mirroring there is no seek or play/pause (also not in the notification or on the lock screen: only
+   Stop); a paused film says paused; "Choose a subtitle file…" works after an app restart.
+9. **One Remote** in the menu, bottom bar and sidebar: it opens the right remote for what plays. Page items are greyed
+   out on the start page; "Find the video with yt-dlp" starts at once.
+10. **yt-dlp updates are checked before use**: the file must come from yt-dlp's own GitHub release, have the listed
+    size and match the release's SHA2-256SUMS; otherwise the old yt-dlp stays ("Not updated: …"). The swap waits for a
+    running yt-dlp. Newer Jackson, Commons Compress, Commons IO and Commons Lang replace the old versions
+    youtubedl-android asks for.
+11. yt-dlp gets its own copy of the page cookies per run, deleted afterwards. The app's data is excluded from cloud
+    backup and device transfer.
+
+### Mirroring
+
+1. **Recovery stays on the hardware encoder.** A lost encoder is made again at the same level after 0.3 s, 1 s, 2 s;
+   mirroring steps down only to a level that has already produced frames and stops after about 10 losses in a
+   minute. The software encoder is used only when the tablet has no hardware VP8 encoder, or once it has produced
+   frames. A hardware encoder that exists but is busy at the start (another app plays video) is tried 3 times, then
+   mirroring stops with "video chip busy".
+2. **The last change reaches the TV**: the newest picture is kept and sent when the encoder can take it, so a still
+   screen after typing or scrolling shows its final state. Every key-frame request from the TV is answered (at most
+   about once a second), and the TV asks again about once a second while it waits, also on a still screen.
+3. **Plain reasons on the tablet** for a failed start, a declined capture, a missing overlay permission, a lost link,
+   Android ending the capture and the TV's own stop reason ("The TV says: …"). Settings has a Mirror screen group for
+   the overlay permission.
+4. **Settings › Advanced › Mirroring test options** (off by default, for a test when the picture keeps stopping):
+   encoder settings Full / Real-time / Minimal, "Never change the encoder's settings while it runs", and "On a still
+   screen, send the last picture again 5 times a second". Each start logs `mirror: test options: …`.
+5. On the TV, a mirror decoder that fails is made again (200 ms, 400 ms, …); after 5 failures in 10 s mirroring stops
+   with a note, and the tablet sees it.
+
+### Films
+
+1. **Films start on a fuller TV.** The free-space margin is now a quarter of what the film may use (cached + free), at
+   least 256 MB, instead of a fixed 1 GB. With no room left, the TV shows "The TV has only N MB free: free some space
+   on the TV", and the tablet's remote and notification say the same; it clears on Back, Close or mirroring.
+2. The first chunk and the **last two** chunks (container header and index) are never evicted; a small cache gives up
+   rewind bytes for the chunk the player waits for instead of stalling.
+3. The download limit holds past 1.15 GB, a lowered limit no longer pauses for minutes, and a seek is served after
+   the current pause.
+4. Player errors: the count starts over once the film has played 10 s past the last one; retries wait 3, 6, 12, then
+   24 s. The film buffer is 10–20 s, at most 32 MB. Opening a film (and deleting the previous one) no longer happens on
+   the TV's main thread.
+
+### Security and privacy (both apps)
+
+1. **The relay serves only its own cast**: the stream, the page and the hosts the cast's own playlists name (and
+   same-site redirects of those). Anything else gets 403 before any request or cookie lookup. The browser's cookies go
+   only to the cast's own hosts. Addresses on the local network are refused unless the stream itself is on it. A relay
+   session ends after 2 h without requests (a running transfer counts as activity).
+2. **Other devices on the Wi-Fi can't crash Tab Cast TV.** An unpaired device may only pair (small messages, closed
+   after 3 min); handshakes, unpaired links and queues are capped; the link, the web remote and the film and relay
+   servers limit request heads and connections and catch every error on a connection.
+3. **Pairing lockouts grow**: 60 s, then doubling up to an hour. After 3 lockouts only "Pair a device" on the TV
+   shows a code, and pressing it ends a lockout. A code typed after the TV closed an unpaired link pairs at the first
+   try; while pairing is locked the tablet shows the TV's real answer (wait N seconds).
+4. **The web remote answers only by the TV's address or a local name** (another name gets 421), refuses a POST from
+   another site (403), and a POST with a body must be JSON: `POST /api/open` needs `Content-Type: application/json`.
+5. Pages in either app can't load `file:` or `content:` addresses, and a frame can't pose as the page to the player
+   commands.
+6. README has a new section "Network and privacy": what crosses the Wi-Fi unencrypted, and every host the apps contact.
+
+### Ad blocking and catching
+
+1. The player's own fetch/XHR requests for segments and playlists are no longer taken for ad videos; exceptions for
+   embedded players apply on the frame's page as well as the top page; `$redirect` rules for simple resources answer
+   with a tiny neutral body instead of a block; the pattern matcher runs in linear time.
+2. Lists that didn't download are retried after 6, 12 and 24 h (log: `ad blocking: <lists> didn't come; trying again
+   in N h`), then with the weekly update.
+3. **Portrait videos keep 1080p**: the quality limit applies to the short side. Ultra-wide variants wider than
+   1920 are left out at the 1080p limit.
+4. Files named like `Documentary_part1.mp4` or `lecture-part-2.mp4` are whole videos, not segments; a shared direct
+   link that looks like a segment is probed and cast when it answers like a file.
+
+### Logs
+
+1. **Web addresses in the logs lose their query string and fragment** (`host/path?…`), in the file, Settings › Log and
+   logcat, unless Settings › Advanced › **Detailed log** is on (tablet only; the TV is always redacted). Logs from older
+   versions are rewritten once at the first start; turning Detailed log off rewrites the logs and saved reports.
+2. Only the newest 10 "This didn't work" reports are kept. One background writer; the log moves to `.old.log` at
+   2 MB while running; a crash is logged as `CRASH on <thread>` with its causes before the app closes.
+
+### Build and release
+
+1. `tools/build.sh` names debug APKs `dist/tab-cast-<v>-debug.apk` and `dist/tab-cast-tv-<v>-debug.apk`: they don't
+   install over the release-signed apps.
+2. **`tools/release.sh`** builds both release APKs only from a clean tree whose HEAD is the tag `v<version>`, runs the
+   tests, checks them (`tools/check-release-apk.sh`: versions, the release certificate, filter lists, native library)
+   and writes `dist/release/tab-cast-<v>.apk`, `tab-cast-tv-<v>.apk` and one `SHA256SUMS`, then scans the APKs'
+   strings (`scripts/scan-apk.sh`). `--untagged` is a trial run into `dist/release-untagged/`.
+3. `tools/publish-fdroid.sh` refuses an untagged or changed tree, uses `tools/release.sh`, starts from the published
+   state every time, and scans the F-Droid checkout, its commit identity and message before committing.
+4. The Gradle wrapper checks the Gradle download's SHA-256, and every dependency is checked against
+   `gradle/verification-metadata.xml`. Tab Cast TV uses Guava 33.8.0-android. The native library builds the same from
+   any checkout folder.
+5. The mirroring probe is built only on request (`-Pprobe`, `tools/build.sh --probe`).
+6. **Licences and source code** page in both apps (tablet Settings › Help, Tab Cast TV's start screen): Tab Cast's
+   licence and source address, every library with its version, licence and source, the notices they ask for and the
+   full licence texts; made from `THIRD_PARTY.md` by `tools/make-licences.py`. SPDX lines in the build scripts,
+   manifests and the web remote page too. `jstest/run.sh --remote-shot` checks the web remote in every state.
+
+### Compatibility
+
+- The link stays one version backward-compatible: HELLO_ACK has a new optional key `code` (whether the TV's pairing
+  code is new or the same), and an unpaired device no longer gets the TV's name, app version, screen or free space
+  (a tablet that pairs inside that link shows the found name and a 16:9 preview until its next connect).
+- The ad-blocking engine cache is format v2: the lists are compiled again once after the update.
+
 ## 0.6.0 (2026-12-03, both apps and Tab Cast for Mac): the 0.6 previews as a release, one icon
 
 1. **0.6.0 = 0.6.0-dev3 as a release** (no other code changes): the new look of both apps (dev3), sound sooner and
