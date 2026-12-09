@@ -7,6 +7,7 @@ import dk.pennico.tabcast.link.Wire
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -62,7 +63,7 @@ class TvSmokeTest {
 
         // --- the tablet's link: unpaired, then the PIN
         val p = LinkClient.connect("127.0.0.1", a.linkPort!!, mapOf("name" to "test tablet"))
-        assertTrue(p.hello["app"]!!.startsWith("Tab Cast TV"))
+        assertNull("the TV's name and version only for a paired tablet", p.hello["app"])
         assertEquals("false", p.hello["paired"])
         val status = CopyOnWriteArrayList<Map<String, String>>()
         val pairRes = CopyOnWriteArrayList<Map<String, String>>()
@@ -244,7 +245,7 @@ class TvSmokeTest {
         val pin = TvApp.pairing.showPin("test")!!
         val p = LinkClient.connect("127.0.0.1", a.linkPort!!, mapOf("name" to "test tablet"))
         assertEquals("1", p.hello["files"])
-        assertTrue((p.hello["free"]?.toLongOrNull() ?: 0) > 0)
+        assertNull("free space only for a paired tablet", p.hello["free"])
         val status = CopyOnWriteArrayList<Map<String, String>>()
         val pairRes = CopyOnWriteArrayList<Map<String, String>>()
         p.onMessage = { m -> if (m.type == Wire.STATUS) status += m.kv(); if (m.type == Wire.PAIR_RESULT) pairRes += m.kv() }
@@ -308,6 +309,10 @@ class TvSmokeTest {
         assertTrue(pump { a.mode == "idle" })
         server.stop()
         p.close()
+        // paired, the tablet learns the TV's free space when it connects
+        val again = LinkClient.connect("127.0.0.1", a.linkPort!!, mapOf("name" to "test tablet", "token" to pairRes.first()["token"]))
+        assertTrue((again.hello["free"]?.toLongOrNull() ?: 0) > 0)
+        again.close()
         c.pause().stop().destroy()
     }
 

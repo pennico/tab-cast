@@ -25,6 +25,10 @@ object Wire {
     val MAGIC = byteArrayOf('T'.code.toByte(), 'C'.code.toByte(), 'M'.code.toByte(), '1'.code.toByte())
     const val HEADER = 16
     const val MAX_PAYLOAD = 8 shl 20
+    /** The longest HELLO and HELLO_ACK taken (a few short `key=value` lines). */
+    const val MAX_HELLO = 16 shl 10
+    /** The longest message taken from a device that isn't paired (it may only send PAIR and PING). */
+    const val MAX_UNPAIRED = 4 shl 10
 
     // tablet -> TV
     const val HELLO = 1          // kv: name, app, token (0.3.0: from pairing; without a valid one only PAIR is accepted)
@@ -59,14 +63,20 @@ object Wire {
     const val FILE = 20
 
     // TV -> tablet
-    const val HELLO_ACK = 101    // kv: name, app, screen, paired (true/false), acks=1 (0.3.3), files=1 + free (bytes, 0.4.0), mirror=1 (0.5.0), codecs (0.6: e.g. vp8,h264,hevc)
+    /**
+     * kv: name, app, screen, paired (true/false), acks=1 (0.3.3), files=1 + free (bytes, 0.4.0), mirror=1 (0.5.0),
+     * codecs (0.6: e.g. vp8,h264,hevc). To a device that isn't paired the TV leaves out name, app, screen and free
+     * ([LinkServer.PAIRED_ONLY_ACK_KEYS]); the tablet then uses the name it found the TV under.
+     */
+    const val HELLO_ACK = 101
     const val KEYFRAME = 102     // mirroring: the TV needs a key frame
     const val PONG = 103
     const val STATS = 104        // mirroring: kv, logged by the tablet
     const val STATUS = 105       // TV browser: kv, see [Status]
     const val PREVIEW = 106      // a JPEG of the TV page (sent while the preview is on)
     const val CAUGHT = 107       // the videos the TV page has, best first: lines "label" (index = line number)
-    const val PAIR_RESULT = 108  // kv ok, token, tries (left), wait (seconds locked), error
+    /** kv ok, token, tries (left), wait (seconds locked), error. After one with wait, the TV ends an unpaired link. */
+    const val PAIR_RESULT = 108
     const val ACK = 109          // kv id: the CMD with that id was carried out (0.3.3; HELLO_ACK says acks=1)
     const val REPORT = 110       // 0.5.0: answer to CMD report: the TV's state and log as text (the tablet saves it)
 
@@ -157,14 +167,17 @@ object Wire {
         out.write(payload, off, len)
     }
 
-    /** Reads one message; EOFException at a clean end, IOException for a broken stream. */
-    fun read(inp: DataInputStream): Msg {
+    /**
+     * Reads one message; EOFException at a clean end, IOException for a broken stream or a payload longer than
+     * [maxLen] (checked before anything is allocated for it).
+     */
+    fun read(inp: DataInputStream, maxLen: Int = MAX_PAYLOAD): Msg {
         val type = inp.read()
         if (type < 0) throw EOFException()
         val flags = inp.readUnsignedByte()
         inp.readUnsignedShort()
         val len = inp.readInt()
-        if (len < 0 || len > MAX_PAYLOAD) throw IOException("bad message length $len (type $type)")
+        if (len < 0 || len > minOf(maxLen, MAX_PAYLOAD)) throw IOException("bad message length $len (type $type)")
         val pts = inp.readLong()
         val p = if (len == 0) EMPTY else ByteArray(len).also { inp.readFully(it) }
         return Msg(type, flags, pts, p)
