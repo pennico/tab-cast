@@ -322,7 +322,7 @@ class LogActivity : AppCompatActivity() {
         val root = column(12) {
             addView(row {
                 addView(button("Share") {
-                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, AppLog.text()), "Share log"))
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, AppLog.scrub(AppLog.text())), "Share log"))
                 })
                 addView(button("Clear", outlined = true) { AppLog.clear(); log.text = "(empty)" })
             })

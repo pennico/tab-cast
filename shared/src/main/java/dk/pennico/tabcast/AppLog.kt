@@ -22,7 +22,8 @@ import java.util.concurrent.atomic.AtomicLong
  * Logging never waits for the disk: lines go to logcat and the ring at once, and one background thread appends them
  * to the file (a full queue drops lines and the file says how many). The file moves to `<name>.old.log` when it
  * passes 2 MB. Web addresses keep their scheme, host and path but lose their query and fragment (they can hold
- * sign-in tokens) unless [detailed] is on.
+ * sign-in tokens) unless [detailed] is on. A crash is logged, and the lines before it are written to the file,
+ * before the app closes.
  */
 object AppLog {
     private var TAG = "TabCast"
@@ -34,12 +35,44 @@ object AppLog {
     private var writer: LogWriter? = null
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
 
-    /** Keep full web addresses (query strings and fragments) in the log. Off by default; the apps persist it. */
+    /**
+     * Keep full web addresses (query strings and fragments) in the log. Off by default; the apps persist it. Turning
+     * it off also removes them from the lines already in the ring.
+     */
     @Volatile var detailed = false
+        set(v) {
+            field = v
+            if (!v) synchronized(this) {
+                val lines = ring.map { redact(it) }
+                ring.clear(); ring.addAll(lines)
+            }
+        }
 
     fun init(ctx: Context, name: String = "tabcast", tag: String = "TabCast") {
         TAG = tag
         start(File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "$name.log"))
+        installCrashHandler()
+    }
+
+    private var crashHandlerInstalled = false
+
+    /**
+     * Logs an uncaught exception (`CRASH on <thread>: <stack>`) and waits briefly for the file to have it and the lines
+     * before it, then hands the exception on to the handler that was there before (which closes the app).
+     */
+    @Synchronized
+    internal fun installCrashHandler() {
+        if (crashHandlerInstalled) return
+        crashHandlerInstalled = true
+        Thread.setDefaultUncaughtExceptionHandler(crashHandler(Thread.getDefaultUncaughtExceptionHandler()))
+    }
+
+    internal fun crashHandler(prev: Thread.UncaughtExceptionHandler?) = Thread.UncaughtExceptionHandler { t, e ->
+        try {
+            i("CRASH on ${t.name}: " + e.stackTraceToString().take(4000))
+            flush(500)
+        } catch (_: Throwable) {}
+        prev?.uncaughtException(t, e)
     }
 
     /** Logs to [file] from now on (also tests). */
@@ -60,7 +93,9 @@ object AppLog {
     }
 
     fun e(msg: String, t: Throwable? = null) {
-        Log.e(TAG, scrub(msg), t)
+        // Logcat would print the throwable's message and causes as they are, full web addresses included.
+        if (t == null || detailed) Log.e(TAG, scrub(msg), t)
+        else Log.e(TAG, redact(msg + "\n" + t.stackTraceToString()))
         i("ERROR " + msg + (t?.let { ": ${it.javaClass.simpleName}: ${it.message}" } ?: ""))
     }
 
@@ -134,6 +169,7 @@ object AppLog {
  * file moves to `<name>.old.log` (replacing the older one) and a new file starts.
  */
 internal class LogWriter(val file: File, private val maxBytes: Long, capacity: Int = 4096) {
+    private companion object { const val FLUSH_EVERY = 64 }
     private val queue = LinkedBlockingQueue<Any>(capacity)
     // Where lines were lost: after the [gapAt]th queued line, [gapCount] lines (guarded by this).
     private var queued = 0L
@@ -144,6 +180,7 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
     val dropped = AtomicLong()
     private var out: OutputStream? = null
     private var size = 0L
+    private var sinceFlush = 0 // the writer thread's
 
     private object Clear
     private object Stop
@@ -175,22 +212,40 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
     fun stop() { queue.offer(Stop, 1, TimeUnit.SECONDS) }
 
     /** Runs the writer on the calling thread until the queue is empty (tests). */
-    fun drain() { while (true) { handle(queue.poll() ?: break) }; close(flushOnly = true) }
+    fun drain() { while (runOne()) Unit }
+
+    /** Handles one queued item on the calling thread, as the writer thread would; false when there was none (tests). */
+    fun runOne(): Boolean {
+        val item = queue.poll() ?: return false
+        if (item === Stop) return false
+        step(item)
+        return true
+    }
 
     private fun loop() {
         while (true) {
             val item = try { queue.take() } catch (_: InterruptedException) { break }
             if (item === Stop) break
-            handle(item)
-            if (queue.isEmpty()) close(flushOnly = true)
+            step(item)
         }
         close(flushOnly = false)
+    }
+
+    /** Handles [item]; the file gets the buffered lines when the queue is empty, and every [FLUSH_EVERY] lines while it isn't. */
+    private fun step(item: Any) {
+        handle(item)
+        if (++sinceFlush >= FLUSH_EVERY || queue.isEmpty()) { close(flushOnly = true); sinceFlush = 0 }
     }
 
     private fun handle(item: Any) {
         when (item) {
             is String -> { noteGap(); write(item + "\n"); written++ }
-            Clear -> { close(flushOnly = false); try { file.writeText("") } catch (_: Exception) {}; size = 0 }
+            Clear -> {
+                close(flushOnly = false)
+                try { file.writeText("") } catch (_: Exception) {}
+                oldFile().delete()
+                size = 0
+            }
             is Flush -> { noteGap(); close(flushOnly = true); item.done.countDown() }
         }
     }
@@ -222,9 +277,11 @@ internal class LogWriter(val file: File, private val maxBytes: Long, capacity: I
 
     private fun rotate() {
         close(flushOnly = false)
-        file.renameTo(File(file.parentFile, file.name.removeSuffix(".log") + ".old.log"))
+        file.renameTo(oldFile())
         size = 0
     }
+
+    private fun oldFile() = File(file.parentFile, file.name.removeSuffix(".log") + ".old.log")
 
     private fun close(flushOnly: Boolean) {
         val o = out ?: return

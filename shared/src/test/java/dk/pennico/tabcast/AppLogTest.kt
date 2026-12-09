@@ -66,14 +66,28 @@ class AppLogTest {
         assertEquals("a?b https://x.example/?q=1", AppLog.scrub("a?b https://x.example/?q=1"))
     }
 
+    @Test fun turningTheDetailedLogOffRemovesFullAddressesFromTheRing() {
+        AppLog.clear()
+        AppLog.detailed = true
+        AppLog.i("cast to https://cdn.example.com/v.m3u8?token=secret4")
+        AppLog.i("scan found 2 TVs")
+        AppLog.detailed = false
+        val lines = AppLog.text().lines()
+        assertFalse(AppLog.text(), AppLog.text().contains("secret"))
+        assertEquals(2, lines.size)
+        assertTrue(lines[0], lines[0].endsWith("  cast to https://cdn.example.com/v.m3u8?…"))
+        assertTrue(lines[1], lines[1].endsWith("  scan found 2 TVs"))
+    }
+
     // --- The file writer ---
 
     @Test fun writerKeepsTheOrderAndFlushWaitsForTheFile() {
         val f = File(tmp.root, "t.log")
-        val w = LogWriter(f, 100_000_000)
+        val w = LogWriter(f, 100_000_000, capacity = 10_000) // room for every line however late the thread starts
         w.start()
         repeat(5_000) { w.add("line $it") }
         assertTrue(w.flush(5_000))
+        assertEquals(0L, w.dropped.get())
         assertEquals((0 until 5_000).map { "line $it" }, f.readLines())
         w.add("after")
         assertTrue(w.flush(5_000))
@@ -97,6 +111,49 @@ class AppLogTest {
         AppLog.clear()
         assertTrue(AppLog.flush(5_000))
         assertEquals(0L, f.length())
+    }
+
+    @Test fun aBusyWriterStillPutsLinesInTheFileEveryFewLines() {
+        val f = File(tmp.root, "b.log")
+        val w = LogWriter(f, 100_000_000, capacity = 1_000) // not started: the test runs it item by item
+        repeat(200) { w.add("busy $it") }
+        repeat(64) { assertTrue(w.runOne()) } // the queue never empties on the way
+        assertEquals((0 until 64).map { "busy $it" }, f.readLines())
+        w.drain()
+        assertEquals(200, f.readLines().size)
+    }
+
+    @Test fun aCrashIsLoggedAndTheLinesBeforeItReachTheFile() {
+        val f = File(tmp.root, "c.log")
+        AppLog.start(f)
+        AppLog.clear()
+        AppLog.i("before the crash")
+        var handedOn: Throwable? = null
+        val handler = AppLog.crashHandler { _, e -> handedOn = e }
+        val boom = IllegalStateException("broke at https://cdn.example.com/v.m3u8?token=secret5")
+        handler.uncaughtException(Thread("player"), boom)
+        assertTrue(handedOn === boom)
+        val lines = f.readLines() // no flush here: the handler waited for the file
+        assertTrue("the crash line is not in the file: $lines", lines.size >= 2)
+        assertTrue(lines.toString(), lines[0].endsWith("  before the crash"))
+        assertTrue(lines.toString(), lines[1].contains("  CRASH on player: java.lang.IllegalStateException: broke at " +
+            "https://cdn.example.com/v.m3u8?…"))
+        assertTrue(lines.toString(), lines.any { it.contains("at dk.pennico.tabcast.AppLogTest") })
+        assertFalse(lines.toString(), lines.any { it.contains("secret") })
+    }
+
+    @Test fun clearAlsoDeletesTheMovedAsideFile() {
+        val f = File(tmp.root, "o.log")
+        val w = LogWriter(f, 1_000)
+        repeat(25) { w.add("x".repeat(99) + it) }
+        w.drain()
+        val old = File(tmp.root, "o.old.log")
+        assertTrue(old.exists())
+        w.clear()
+        w.add("after")
+        w.drain()
+        assertFalse(old.exists())
+        assertEquals(listOf("after"), f.readLines())
     }
 
     @Test fun aFullQueueDropsAndCountsInsteadOfWaiting() {
