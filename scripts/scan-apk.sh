@@ -2,14 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Scans built APKs for private patterns. scripts/scan-private.sh skips binary files, so this turns an APK's contents
 # into text first and runs scan-private.sh over that:
-#   - the string tables of classes*.dex and of the native libraries (lib/*/*.so), with `strings`
+#   - the string table of every classes*.dex (read from the dex format: no random bytes from code or data)
+#   - the readable strings of the native libraries (lib/*/*.so, with `strings`)
 #   - the resource strings (`aapt2 dump strings`) and the manifest (`aapt2 dump xmltree`), when aapt2 is on the PATH
 #     (tools/env.sh puts the SDK's build-tools there)
 #   - every text file in the APK (assets, META-INF, …) as it is; the third-party filter lists (assets/filters/<list>.txt,
 #     full of addresses) are skipped as in the source scan, assets/filters/lists.txt is kept
 #   - the strings of any other binary entry
-# Bundled archives inside the APK (e.g. lib/*/libpython.zip.so, compressed third-party code) are not unpacked: only
-# their readable strings are scanned.
+# Bundled archives inside the APK (lib/*/*.zip.so: yt-dlp's Python, third-party code that tools/check-release-apk.sh
+# compares with the debug build) are not scanned: only their member names are.
 # Prints file names (<apk>: <entry>.txt:<line>), never the matching text. Exit 0: all clean; 1: a match or an error.
 #
 # Third-party code and R8's short generated names can contain a short private pattern by chance. After checking such
@@ -36,6 +37,21 @@ done
 command -v strings >/dev/null || { echo "scan-apk: 'strings' (binutils) is needed" >&2; exit 1; }
 AAPT2=$(command -v aapt2 || true)
 [ -n "$AAPT2" ] || echo "scan-apk: aapt2 not on the PATH: resource strings and the manifest are scanned as raw strings only" >&2
+# A dex file's string table: header string_ids_size (0x38) and string_ids_off (0x3c); each id points at a ULEB128
+# length and a NUL-terminated MUTF-8 string. One string per line (newlines inside a string become spaces).
+# shellcheck disable=SC2016
+DEX_STRINGS='
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+n, off = struct.unpack_from("<II", d, 0x38)
+out = sys.stdout.buffer
+for i in range(n):
+    p = struct.unpack_from("<I", d, off + 4 * i)[0]
+    while d[p] & 0x80: p += 1
+    p += 1
+    e = d.index(b"\0", p)
+    out.write(d[p:e].replace(b"\n", b" ").replace(b"\r", b" ") + b"\n")
+'
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 rc=0
@@ -53,6 +69,10 @@ for apk in "$@"; do
             assets/filters/*.txt) continue ;;                    # third-party filter lists, downloaded verbatim
         esac
         mkdir -p "$t/$(dirname "$e")"
+        case $e in
+            classes*.dex) python3 -I -c "$DEX_STRINGS" "$x/$e" > "$t/$e.strings.txt"; continue ;;
+            lib/*.zip.so) python3 -I -m zipfile -l "$x/$e" | cut -d' ' -f1 > "$t/$e.names.txt"; continue ;;
+        esac
         if grep -Iq . "$x/$e" 2>/dev/null || [ ! -s "$x/$e" ]; then cp "$x/$e" "$t/$e"
         else strings -a -n 6 "$x/$e" > "$t/$e.strings.txt"; fi
     done < "$tmp/entries"
