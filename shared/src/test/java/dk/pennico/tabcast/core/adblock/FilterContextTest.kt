@@ -171,4 +171,75 @@ class FilterContextTest {
         assertTrue(FilterLists.updateComplete(lists, setOf("a", "b")) { it == "dl" })
         assertTrue(FilterLists.updateComplete(lists, setOf("dl"), none))
     }
+
+    /**
+     * The app's update loop on a fake clock: [arrives] says whether a list's download works on a given try. Returns
+     * the downloads per list, the recompiles, the waits between tries and the try count until the update is done.
+     */
+    private class Run(val downloads: Map<String, Int>, val recompiles: Int, val waits: List<Long>, val tries: Int)
+
+    private fun runUpdate(lists: List<FilterLists.Entry>, arrives: (String, Int) -> Boolean): Run {
+        val downloads = HashMap<String, Int>()
+        val have = HashSet<String>()
+        var recompiles = 0
+        val waits = ArrayList<Long>()
+        var now = 1_000_000L
+        var retry: FilterLists.Retry? = null
+        var tries = 0
+        while (true) {
+            tries++
+            assertTrue("tries never end", tries <= 10)
+            val fetched = HashSet<String>()
+            for (l in FilterLists.toFetch(lists, retry)) {
+                downloads[l.name] = (downloads[l.name] ?: 0) + 1
+                if (arrives(l.name, tries)) { fetched += l.name; have += l.name }
+            }
+            if (fetched.isNotEmpty()) recompiles++
+            // what the app keeps on disk between tries
+            retry = FilterLists.Retry.decode(FilterLists.afterTry(lists, retry, fetched, now) { it in have }?.encode()) ?: break
+            assertTrue(retry.due(retry.nextAt))
+            assertFalse(retry.due(retry.nextAt - 1))
+            waits += retry.nextAt - now
+            now = retry.nextAt
+        }
+        return Run(downloads, recompiles, waits, tries)
+    }
+
+    @Test fun aListThatNeverComesIsRetriedAloneThenWaitsForNextWeek() {
+        val lists = listOf(FilterLists.Entry("a", "", ""), FilterLists.Entry("b", "", ""), FilterLists.Entry("dl", "", "", shipped = false))
+        val h = 3600_000L
+        // the download-only list's host never answers: the others come once, one recompile, three short retries of
+        // that list alone, then the update is done until next week
+        val never = runUpdate(lists) { name, _ -> name != "dl" }
+        assertEquals(mapOf("a" to 1, "b" to 1, "dl" to 4), never.downloads)
+        assertEquals(1, never.recompiles)
+        assertEquals(listOf(6 * h, 12 * h, 24 * h), never.waits)
+        assertEquals(4, never.tries)
+        // it comes on the second try: a second recompile, done
+        val late = runUpdate(lists) { name, t -> name != "dl" || t == 2 }
+        assertEquals(mapOf("a" to 1, "b" to 1, "dl" to 2), late.downloads)
+        assertEquals(2, late.recompiles)
+        assertEquals(listOf(6 * h), late.waits)
+        // nothing comes (no internet behind the Wi-Fi): every list is tried each time, never a recompile
+        val offline = runUpdate(lists) { _, _ -> false }
+        assertEquals(mapOf("a" to 4, "b" to 4, "dl" to 4), offline.downloads)
+        assertEquals(0, offline.recompiles)
+        // a shipped list that fails once while the rest comes: done at once, as before
+        val oneFails = runUpdate(lists) { name, _ -> name != "a" }
+        assertEquals(1, oneFails.tries)
+    }
+
+    @Test fun retryStateSurvivesARestartAndAClockSetBack() {
+        val r = FilterLists.Retry(2, setOf("easylist", "ubo-filters"), 1_700_000_000_000L)
+        val back = FilterLists.Retry.decode(r.encode())!!
+        assertEquals(2, back.tries)
+        assertEquals(setOf("easylist", "ubo-filters"), back.fetched)
+        assertEquals(r.nextAt, back.nextAt)
+        assertEquals(emptySet<String>(), FilterLists.Retry.decode(FilterLists.Retry(1, emptySet(), 5).encode())!!.fetched)
+        assertNull(FilterLists.Retry.decode(""))
+        assertNull(FilterLists.Retry.decode("x y"))
+        // a next try further ahead than any wait means the clock moved back: it is due now
+        assertTrue("due after a clock set back", r.due(r.nextAt - FilterLists.RETRY_DELAYS_MS.last() - 1))
+        assertFalse(r.due(r.nextAt - 3600_000L))
+    }
 }

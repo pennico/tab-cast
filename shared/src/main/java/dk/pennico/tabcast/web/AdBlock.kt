@@ -48,9 +48,8 @@ object AdBlock {
     private var handler: Handler? = null
     private lateinit var app: Context
     private const val WEEK_MS = 7L * 24 * 3600 * 1000
-    /** After an update where lists didn't come (see [FilterLists.updateComplete]), the next try. */
-    private const val RETRY_MS = 6L * 3600 * 1000
-    private val retry = Runnable { maybeUpdate(force = false) }
+    /** After an update where lists didn't come, the next try (see [FilterLists.afterTry]). */
+    private val retryTask = Runnable { maybeUpdate(force = false) }
 
     fun lists(ctx: Context): List<FilterLists.Entry> =
         FilterLists.parseManifest(ctx.assets.open(FilterLists.MANIFEST).bufferedReader().use { it.readText() })
@@ -132,15 +131,27 @@ object AdBlock {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    /**
+     * The weekly list update. When lists didn't come, it is tried again after 6, 12 and 24 hours, each time only for
+     * the lists still missing (a recompile only when one comes); after that it waits for next week's update.
+     */
     private fun maybeUpdate(force: Boolean) {
         if (!force && deferWhile?.invoke() == true) { handler?.postDelayed({ maybeUpdate(false) }, 30 * 60_000L); return }
         val stamp = File(dir(app), "last-update")
-        val age = System.currentTimeMillis() - stamp.lastModified()
-        if (!force && stamp.exists() && age < WEEK_MS) return
+        val retryFile = File(dir(app), "update-retry")
+        val now = System.currentTimeMillis()
+        val retry = if (force) null else FilterLists.Retry.decode(if (retryFile.exists()) retryFile.readText() else null)
+        if (retry != null && !retry.due(now)) {
+            // the daily check or a new start before the retry is due: keep its time
+            handler?.removeCallbacks(retryTask)
+            handler?.postDelayed(retryTask, retry.nextAt - now)
+            return
+        }
+        if (!force && retry == null && stamp.exists() && now - stamp.lastModified() < WEEK_MS) return
         if (!force && !unmetered()) { AppLog.i("ad blocking: list update waits for Wi-Fi"); return }
         val fetched = HashSet<String>()
         val lists = lists(app)
-        for (l in lists) {
+        for (l in FilterLists.toFetch(lists, retry)) {
             try {
                 val c = URL(l.url).openConnection() as HttpURLConnection
                 c.connectTimeout = 20_000; c.readTimeout = 60_000
@@ -157,13 +168,19 @@ object AdBlock {
                 AppLog.i("ad blocking: ${l.name} update failed: ${e.message}")
             }
         }
-        handler?.removeCallbacks(retry)
-        if (FilterLists.updateComplete(lists, fetched) { File(dir(app), "$it.txt.gz").length() > 1000 }) {
-            stamp.writeText("${System.currentTimeMillis()}")
-            stamp.setLastModified(System.currentTimeMillis())
+        handler?.removeCallbacks(retryTask)
+        val next = FilterLists.afterTry(lists, retry, fetched, now) { File(dir(app), "$it.txt.gz").length() > 1000 }
+        if (next == null) {
+            retryFile.delete()
+            stamp.writeText("$now")
+            stamp.setLastModified(now)
+            val missing = lists.filter { it.name !in fetched && (retry == null || it.name !in retry.fetched) }
+            if (retry != null && missing.isNotEmpty()) AppLog.i("ad blocking: ${missing.joinToString { it.name }} didn't come; next try with next week's update")
         } else {
-            AppLog.i("ad blocking: ${lists.size - fetched.size} of ${lists.size} lists didn't come; trying again in 6 h")
-            handler?.postDelayed(retry, RETRY_MS)
+            retryFile.writeText(next.encode())
+            val missing = FilterLists.toFetch(lists, next)
+            AppLog.i("ad blocking: ${missing.joinToString { it.name }} didn't come; trying again in ${(next.nextAt - now) / 3600_000} h")
+            handler?.postDelayed(retryTask, next.nextAt - now)
         }
         AppLog.i("ad blocking: ${fetched.size} lists downloaded" + if (fetched.isNotEmpty()) "; recompiling" else "")
         if (fetched.isNotEmpty()) load(forceCompile = true)

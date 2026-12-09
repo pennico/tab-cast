@@ -56,6 +56,45 @@ object FilterLists {
         return fetched.isNotEmpty() && lists.all { it.name in fetched || it.shipped || have(it.name) }
     }
 
+    /**
+     * A list update that isn't done yet (see [updateComplete]): the lists that came in its tries so far, how many tries
+     * came back incomplete, and when the next one is due. The apps keep it in a file, so a restart doesn't start over.
+     */
+    class Retry(val tries: Int, val fetched: Set<String>, val nextAt: Long) {
+        /** Is the next try due at [now]? Also when [nextAt] lies further ahead than any wait (the clock was set back). */
+        fun due(now: Long) = now >= nextAt || nextAt - now > RETRY_DELAYS_MS.last()
+
+        fun encode() = "$tries $nextAt ${fetched.joinToString(",")}"
+
+        companion object {
+            fun decode(s: String?): Retry? {
+                val p = s?.trim()?.split(' ', limit = 3) ?: return null
+                val tries = p[0].toIntOrNull() ?: return null
+                val at = p.getOrNull(1)?.toLongOrNull() ?: return null
+                return Retry(tries, p.getOrElse(2) { "" }.split(',').filter { it.isNotBlank() }.toSet(), at)
+            }
+        }
+    }
+
+    /** The waits after the first, second and third incomplete try; after a fourth the update waits for next week. */
+    val RETRY_DELAYS_MS = longArrayOf(6L * 3600_000, 12L * 3600_000, 24L * 3600_000)
+
+    /** The lists a try downloads: all of them, or on a retry only those that didn't come in the earlier tries. */
+    fun toFetch(lists: List<Entry>, retry: Retry?): List<Entry> =
+        if (retry == null) lists else lists.filter { it.name !in retry.fetched }
+
+    /**
+     * After a try that downloaded [fetched] at [now]: null when the update is done until next week (nothing is missing,
+     * or the retries are used up, so a list that never comes waits for next week's update), else the retry to keep.
+     */
+    fun afterTry(lists: List<Entry>, retry: Retry?, fetched: Set<String>, now: Long, have: (String) -> Boolean): Retry? {
+        val all = (retry?.fetched ?: emptySet()) + fetched
+        if (updateComplete(lists, all, have)) return null
+        val tries = (retry?.tries ?: 0) + 1
+        if (tries > RETRY_DELAYS_MS.size) return null
+        return Retry(tries, all, now + RETRY_DELAYS_MS[tries - 1])
+    }
+
     /** "112,912 network rules, 25,137 hiding rules" for the log and the settings. */
     fun counts(e: FilterEngine): String =
         "%,d network rules, %,d hiding rules".format(e.info["count.network"]?.toIntOrNull() ?: 0, e.info["count.hiding"]?.toIntOrNull() ?: 0)
