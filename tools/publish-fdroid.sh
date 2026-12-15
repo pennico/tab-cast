@@ -25,8 +25,8 @@
 # fdroidserver: $FDROID (default: `fdroid` on the PATH). Commit author of the repo: $FDROID_GIT_NAME and
 # $FDROID_GIT_EMAIL. tools/env.sh may set all of these from a local, git-ignored private/env.sh.
 #
-# What goes to the public repo: the Tab Cast and Tab Cast TV APKs, the index, metadata/ (names and descriptions) and the icon. No
-# source, no host names or addresses, no logs. The last 3 versions of each app stay in repo/, older ones go to
+# What goes to the public repo: the Tab Cast and Tab Cast TV APKs, the index, metadata/ (names and descriptions), the icon, README.md and
+# LICENSE (GPL-3.0). No source, no host names or addresses, no logs. The last 3 versions of each app stay in repo/, older ones go to
 # archive/ (fdroid archive_older).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -139,6 +139,8 @@ if find "$CHECKOUT" -path "$CHECKOUT/.git" -prune -o \( -name '*.p12' -o -name '
     echo "key material in the checkout: refusing to commit" >&2; exit 1
 fi
 cp tools/fdroid/README-repo.md "$CHECKOUT/README.md"
+# The APKs' licence (GPL-3.0-or-later), so the site carries it next to them; README.md says where their source is.
+cp LICENSE "$CHECKOUT/LICENSE"
 # The whole checkout as it will be public (text files; the APKs were scanned by tools/release.sh).
 scripts/scan-private.sh "$CHECKOUT" || { echo "private patterns in the F-Droid checkout: refusing to commit" >&2; exit 1; }
 git -C "$CHECKOUT" add -A
