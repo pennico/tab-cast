@@ -19,6 +19,16 @@ int cc_fs_add_file(cc_fs *fs, const char *path, const char *content_type, char *
 // Registers a copy of a buffer.
 int cc_fs_add_data(cc_fs *fs, const char *name, const void *data, size_t len, const char *content_type,
                    char *url_path, size_t cap);
+// A folder whose files are made while they are served (HLS segments from a live conversion): "<url_path>/<file>"
+// is dir/<file> when <file> is a plain name (cc_fs_plain_name). ready(ctx, file) runs first, outside every lock, and
+// may block until the file is complete: 0 serves it, -1 answers 404. Content types by extension (.m3u8, .ts, .m4s,
+// .mp4, .vtt, .aac).
+typedef int (*cc_fs_ready)(void *ctx, const char *file);
+int cc_fs_add_dir(cc_fs *fs, const char *name, const char *dir, cc_fs_ready ready, void *ctx, char *url_path,
+                  size_t cap);
+// 1 when s is a plain file name: 1-128 of [A-Za-z0-9._-], not starting with '.'.
+int cc_fs_plain_name(const char *s);
+
 void cc_fs_stats(cc_fs *fs, long *requests, long long *bytes, int *open_connections);
 void cc_fs_stop(cc_fs *fs);
 

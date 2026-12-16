@@ -61,16 +61,37 @@ static void logRequest(const char *method, const char *path, const char *range, 
     NSLog(@"Tab Cast: the Chromecast fetched %s …%s%s%s → %d", method, name ? name : path, range[0] ? " " : "", range, status);
 }
 
+static int conversionReady(void *ctx, const char *file) { return [(__bridge TCConversion *)ctx ready:file]; }
+
 @implementation TCFileCast {
     TCCastLink *_link;
     cc_fs *_fs;
+    TCConversion *_conv;
     NSString *_type, *_url, *_subUrl, *_subType, *_subLang;
 }
 
 + (instancetype)play:(NSURL *)file on:(TCCastLink *)link subtitles:(NSURL *)subtitles error:(NSString **)error {
-    NSString *why = nil;
-    NSString *type = TCDirectContentType(file, &why);
-    if (!type) { *error = why; return nil; }
+    NSString *why = nil, *probeWhy = nil;
+    TCMediaInfo *info = [TCMediaInfo probe:file error:&probeWhy];
+    NSString *type = nil;
+    BOOL convert = NO;
+    if (info.direct) type = info.directType;
+    else if (info) {
+        if (!TCToolPath(@"ffmpeg")) {
+            *error = [NSString stringWithFormat:@"\"%@\" has to be converted for a Chromecast (%@). Install ffmpeg with Homebrew "
+                                                @"(brew install ffmpeg) and try again: Tab Cast then converts it while it plays.",
+                                                file.lastPathComponent, info.why];
+            return nil;
+        }
+        convert = YES;
+        type = @"application/x-mpegURL";
+    } else if (!TCToolPath(@"ffprobe") && !(type = TCDirectContentType(file, &why))) {
+        *error = [NSString stringWithFormat:@"%@. Install ffmpeg with Homebrew (brew install ffmpeg): Tab Cast then converts it while it plays.", why];
+        return nil;
+    } else if (!type) {
+        *error = probeWhy ?: @"This file can't be read";
+        return nil;
+    }
     NSString *ip = link.localAddress;
     if (!ip) { *error = @"This Mac's address on the Wi-Fi is unknown"; return nil; }
     TCFileCast *c = [TCFileCast new];
@@ -79,19 +100,33 @@ static void logRequest(const char *method, const char *path, const char *range, 
     c->_type = type;
     c->_title = file.URLByDeletingPathExtension.lastPathComponent;
     c->_subtitleChoices = TCSubtitlesNextTo(file);
+    c->_innerSubtitles = info.subtitles ?: @[];
     char err[200], path[512];
     cc_fs_log = logRequest;
     c->_fs = cc_fs_start(0, err, sizeof err);
     if (!c->_fs) { *error = [NSString stringWithFormat:@"Can't serve the file (%s)", err]; return nil; }
-    if (cc_fs_add_file(c->_fs, file.path.fileSystemRepresentation, type.UTF8String, path, sizeof path) != 0) {
-        [c abandon];
-        *error = @"Can't read the file";
-        return nil;
+    if (convert) {
+        c->_conv = [TCConversion start:file info:info error:&why];
+        if (!c->_conv) { [c abandon]; *error = why; return nil; }
+        c->_converting = YES;
+        c->_convertWhy = info.why;
+        if (cc_fs_add_dir(c->_fs, "film", c->_conv.dir.fileSystemRepresentation, conversionReady, (__bridge void *)c->_conv, path, sizeof path) != 0) {
+            [c abandon];
+            *error = @"Can't serve the converted film";
+            return nil;
+        }
+        c->_url = [NSString stringWithFormat:@"http://%@:%d%s/index.m3u8", ip, cc_fs_port(c->_fs), path];
+    } else {
+        if (cc_fs_add_file(c->_fs, file.path.fileSystemRepresentation, type.UTF8String, path, sizeof path) != 0) {
+            [c abandon];
+            *error = @"Can't read the file";
+            return nil;
+        }
+        c->_url = [NSString stringWithFormat:@"http://%@:%d%s", ip, cc_fs_port(c->_fs), path];
     }
-    c->_url = [NSString stringWithFormat:@"http://%@:%d%s", ip, cc_fs_port(c->_fs), path];
     if (subtitles && ![c serveSubtitles:subtitles error:&why]) NSLog(@"Tab Cast: subtitles left out: %@", why);
     if (![c loadAt:0 error:error]) { [c abandon]; return nil; }
-    NSLog(@"Tab Cast: playing %@ (%@) on %@%@", c->_title, type, link.device.name,
+    NSLog(@"Tab Cast: playing %@ (%@%@) on %@%@", c->_title, type, convert ? [@", converted: " stringByAppendingString:info.why] : @"", link.device.name,
           c->_subtitleFile ? [NSString stringWithFormat:@" with %@", c->_subtitleFile.lastPathComponent] : @"");
     return c;
 }
@@ -121,6 +156,7 @@ static void logRequest(const char *method, const char *path, const char *range, 
     cc_load l = {
         .url = _url.UTF8String, .content_type = _type.UTF8String, .title = _title.UTF8String, .start = start,
         .subtitle_url = _subUrl.UTF8String, .subtitle_type = _subType.UTF8String, .subtitle_lang = _subLang.UTF8String,
+        .hls_segment_format = _conv ? "ts" : NULL, .hls_video_segment_format = _conv ? "mpeg2_ts" : NULL,
     };
     return [_link load:&l error:error];
 }
@@ -129,8 +165,10 @@ static void logRequest(const char *method, const char *path, const char *range, 
     TCMediaNow n = _link.mediaNow;
     NSString *state = !strcmp(n.state, "PLAYING") ? @"Playing" : !strcmp(n.state, "PAUSED") ? @"Paused"
                     : !strcmp(n.state, "BUFFERING") ? @"Loading" : !strcmp(n.state, "IDLE") ? @"Stopped" : @"Starting";
-    if (n.duration <= 0) return state;
-    return [NSString stringWithFormat:@"%@ · %@ / %@", state, TCClock(n.position), TCClock(n.duration)];
+    NSString *f = _conv.failure;
+    if (f) return [@"Conversion failed: " stringByAppendingString:f];
+    NSString *line = n.duration <= 0 ? state : [NSString stringWithFormat:@"%@ · %@ / %@", state, TCClock(n.position), TCClock(n.duration)];
+    return _conv ? [@"Converted on this Mac · " stringByAppendingString:line] : line;
 }
 
 - (BOOL)paused { return !strcmp(_link.mediaNow.state, "PAUSED"); }
@@ -150,6 +188,7 @@ static void logRequest(const char *method, const char *path, const char *range, 
     double at = _link.mediaNow.position;
     BOOL wasPaused = self.paused;
     NSString *why = nil;
+    _innerSubtitle = nil;
     if (!file) { _subUrl = nil; _subType = nil; _subtitleFile = nil; }
     else if (![self serveSubtitles:file error:&why]) {
         if (error) *error = [NSString stringWithFormat:@"%@: %@", file.lastPathComponent, why];
@@ -160,13 +199,31 @@ static void logRequest(const char *method, const char *path, const char *range, 
     return YES;
 }
 
+- (void)useInnerSubtitle:(TCInnerSubtitle *)s done:(void (^)(NSString *error))done {
+    __weak TCFileCast *weak = self;
+    TCExtractSubtitle(_file, s.index, ^(NSString *vtt) {
+        TCFileCast *me = weak;
+        if (!me) return;
+        if (!vtt) { done(@"ffmpeg couldn't read those subtitles"); return; }
+        NSString *err = nil;
+        BOOL ok = [me useSubtitles:[NSURL fileURLWithPath:vtt] error:&err];
+        [NSFileManager.defaultManager removeItemAtPath:vtt error:NULL]; // served from memory
+        if (ok) me->_innerSubtitle = s;
+        done(ok ? nil : err);
+    });
+}
+
+- (NSString *)conversionFailure { return _conv.failure; }
+
 - (void)stop {
     [_link stopApp];
     [self abandon];
 }
 
 - (void)abandon {
+    [_conv stop]; // first: a request waiting for a segment returns
     if (_fs) { cc_fs_stop(_fs); _fs = NULL; }
+    _conv = nil;
 }
 
 - (void)dealloc { [self abandon]; }

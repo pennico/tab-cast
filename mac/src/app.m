@@ -7,7 +7,6 @@
 // shows, or a Chromecast found on the Wi-Fi (chromecast.m: its built-in receivers, no app of ours on it).
 
 #import <AppKit/AppKit.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "engine.h"
 #import "macos.h"
 #import "check.h"
@@ -166,6 +165,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     if (_file) {
         [self note:m text:[NSString stringWithFormat:@"%@ on %@", [self shorten:_file.title], [d stringForKey:kCastName]]];
         [self note:m text:[@"   " stringByAppendingString:_file.statusLine]];
+        if (_status.length) [self note:m text:[@"   " stringByAppendingString:_status]];
         [self add:m title:_file.paused ? @"Play" : @"Pause" action:@selector(filePlayPause:)];
         [self add:m title:@"Back 10 Seconds" action:@selector(fileBack:)];
         [self add:m title:@"Forward 30 Seconds" action:@selector(fileForward:)];
@@ -175,7 +175,13 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
         NSMenuItem *off = [self add:subs.submenu title:@"None" action:@selector(fileSubtitles:)];
         off.state = _file.subtitleFile ? NSControlStateValueOff : NSControlStateValueOn;
         NSMutableArray *choices = [_file.subtitleChoices mutableCopy];
-        if (_file.subtitleFile && ![choices containsObject:_file.subtitleFile]) [choices addObject:_file.subtitleFile];
+        if (_file.subtitleFile && !_file.innerSubtitle && ![choices containsObject:_file.subtitleFile]) [choices addObject:_file.subtitleFile];
+        for (TCInnerSubtitle *t in _file.innerSubtitles) {
+            NSMutableString *label = [NSMutableString stringWithFormat:@"%@ (in the film)", t.label];
+            NSMenuItem *x = [self add:subs.submenu title:label action:@selector(fileInnerSubtitles:)];
+            x.representedObject = t;
+            x.state = t == _file.innerSubtitle ? NSControlStateValueOn : NSControlStateValueOff;
+        }
         for (NSURL *u in choices) {
             NSMenuItem *x = [self add:subs.submenu title:u.lastPathComponent action:@selector(fileSubtitles:)];
             x.representedObject = u;
@@ -373,8 +379,10 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
                                                               title, TCClock(now.position)]];
     else if (!strcmp(now.idle, "FINISHED")) [self fileEnded:[NSString stringWithFormat:@"Finished: %@", [self shorten:title]] alert:nil];
     else if (!strcmp(now.idle, "ERROR"))
-        [self fileEnded:nil alert:[NSString stringWithFormat:@"The Chromecast couldn't play \"%@\". It plays MP4 files with H.264 "
-                                                              @"video and AAC or MP3 sound, and WebM with VP8.", title]];
+        [self fileEnded:nil alert:_file.conversionFailure
+                                      ? [NSString stringWithFormat:@"Converting \"%@\" failed: %@", title, _file.conversionFailure]
+                                      : [NSString stringWithFormat:@"The Chromecast couldn't play \"%@\". It plays MP4 files with H.264 "
+                                                                   @"video and AAC or MP3 sound, and WebM with VP8.", title]];
     else if (!strcmp(now.idle, "CANCELLED")) [self fileEnded:@"Stopped on the TV" alert:nil];
 }
 
@@ -434,7 +442,6 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.message = @"Choose a film or a song to play on the Chromecast. Subtitle files next to it (same name) come along.";
     p.prompt = @"Play on the TV";
-    p.allowedContentTypes = @[ UTTypeMovie, UTTypeAudio ];
     if ([p runModal] != NSModalResponseOK || !p.URL) return;
     [self playFile:p.URL];
 }
@@ -469,6 +476,18 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 - (void)fileSubtitles:(NSMenuItem *)i {
     NSString *err = nil;
     if (_file && ![_file useSubtitles:i.representedObject error:&err]) [self alert:@"Can't use the subtitles" text:err];
+}
+
+- (void)fileInnerSubtitles:(NSMenuItem *)i {
+    if (!_file) return;
+    _status = @"Getting the subtitles out of the film…";
+    __weak TCApp *weak = self;
+    [_file useInnerSubtitle:i.representedObject done:^(NSString *error) {
+        TCApp *me = weak;
+        if (!me) return;
+        me->_status = nil;
+        if (error) [me alert:@"Can't use the subtitles" text:error];
+    }];
 }
 
 - (void)fileChooseSubtitles:(id)s {

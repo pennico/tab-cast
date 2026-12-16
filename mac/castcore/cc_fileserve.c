@@ -24,10 +24,12 @@ void (*cc_fs_log)(const char *method, const char *path, const char *range, int s
 
 typedef struct {
     char path[160];
-    char file[1024];
+    char file[1024];      // a file, or the folder of a dir entry
     char *data;
     size_t len;
     char ctype[64];
+    cc_fs_ready ready;    // a dir entry
+    void *ctx;
 } entry;
 
 struct cc_fs {
@@ -124,6 +126,39 @@ int cc_fs_add_file(cc_fs *fs, const char *path, const char *content_type, char *
     struct stat st;
     if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) return -1;
     return add(fs, path, path, NULL, 0, content_type, url_path, cap);
+}
+
+int cc_fs_plain_name(const char *s) {
+    size_t n = 0;
+    if (!s || !*s || *s == '.') return 0;
+    for (; s[n]; n++) {
+        unsigned char c = (unsigned char)s[n];
+        if (n >= 128 || !(isalnum(c) || c == '.' || c == '-' || c == '_')) return 0;
+    }
+    return 1;
+}
+
+static const char *type_by_ext(const char *f) {
+    const char *dot = strrchr(f, '.');
+    if (!dot) return "application/octet-stream";
+    if (!strcasecmp(dot, ".m3u8")) return "application/vnd.apple.mpegurl";
+    if (!strcasecmp(dot, ".ts")) return "video/mp2t";
+    if (!strcasecmp(dot, ".m4s") || !strcasecmp(dot, ".mp4")) return "video/mp4";
+    if (!strcasecmp(dot, ".vtt")) return "text/vtt; charset=utf-8";
+    if (!strcasecmp(dot, ".aac")) return "audio/aac";
+    return "application/octet-stream";
+}
+
+int cc_fs_add_dir(cc_fs *fs, const char *name, const char *dir, cc_fs_ready ready, void *ctx, char *url_path,
+                  size_t cap) {
+    struct stat st;
+    if (!ready || stat(dir, &st) < 0 || !S_ISDIR(st.st_mode)) return -1;
+    if (add(fs, name, dir, NULL, 0, NULL, url_path, cap) < 0) return -1;
+    pthread_mutex_lock(&fs->mu);
+    fs->e[fs->n - 1].ready = ready;
+    fs->e[fs->n - 1].ctx = ctx;
+    pthread_mutex_unlock(&fs->mu);
+    return 0;
 }
 
 int cc_fs_add_data(cc_fs *fs, const char *name, const void *data, size_t len, const char *content_type,
@@ -235,10 +270,27 @@ static void *conn_thread(void *arg) {
         }
         entry e;
         int found = 0;
+        char inner[1200];
         pthread_mutex_lock(&fs->mu);
-        for (int i = 0; i < fs->n; i++)
-            if (strcmp(fs->e[i].path, path) == 0) { e = fs->e[i]; found = 1; break; }
+        for (int i = 0; i < fs->n && !found; i++) {
+            size_t pl = strlen(fs->e[i].path);
+            if (!fs->e[i].ready && strcmp(fs->e[i].path, path) == 0) { e = fs->e[i]; found = 1; }
+            else if (fs->e[i].ready && strncmp(fs->e[i].path, path, pl) == 0 && path[pl] == '/' &&
+                     cc_fs_plain_name(path + pl + 1)) {
+                e = fs->e[i];
+                found = 2;
+            }
+        }
         pthread_mutex_unlock(&fs->mu);
+        if (found == 2) {
+            // A file of a folder: wait until it is ready, then serve it like any file.
+            const char *f = path + strlen(e.path) + 1;
+            if (e.ready(e.ctx, f) != 0 || snprintf(inner, sizeof inner, "%s/%s", e.file, f) >= (int)sizeof inner) found = 0;
+            else {
+                snprintf(e.file, sizeof e.file, "%s", inner);
+                snprintf(e.ctype, sizeof e.ctype, "%s", type_by_ext(f));
+            }
+        }
         if (!found) {
             reply_simple(s, 404, "Not Found", keep);
             if (cc_fs_log) cc_fs_log(method, path, range, 404);

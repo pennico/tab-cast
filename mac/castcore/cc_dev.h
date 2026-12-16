@@ -68,6 +68,8 @@ typedef struct {
     const char *subtitle_type;  // "text/vtt" (NULL) or "application/ttml+xml"
     const char *subtitle_lang;  // "en", ...
     int subtitles_off;          // load the track but don't show it
+    const char *hls_segment_format;        // HLS: "ts" or "fmp4" (NULL: the receiver guesses)
+    const char *hls_video_segment_format;  // HLS: "mpeg2_ts" or "fmp4"
     double start;               // seconds
     int live;                   // streamType LIVE instead of BUFFERED
 } cc_load;

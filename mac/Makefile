@@ -9,9 +9,9 @@ ARCH    = -arch arm64 -arch x86_64 -mmacosx-version-min=13.0
 CFLAGS  = -O2 -Wall -Wextra -fobjc-arc $(ARCH) -Isrc -Icastcore
 LIBS    = -framework Foundation -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
           -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreAudio \
-          -framework ApplicationServices -framework UniformTypeIdentifiers -framework IOKit -framework Security -framework AudioToolbox -framework Network
-SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/link.c src/sendq.c
-HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h src/chromecast.h src/filecast.h castcore/*.h
+          -framework ApplicationServices -framework IOKit -framework Security -framework AudioToolbox -framework Network
+SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/convert.m src/link.c src/sendq.c
+HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h src/chromecast.h src/filecast.h src/convert.h castcore/*.h
 # castcore: the Chromecast sender in plain C (castcore/README.md), built on its own (no ARC, its own warnings).
 CORE    = castcore/cc_json.c castcore/cc_proto.c castcore/cc_chan.c castcore/cc_discover.c castcore/cc_dev.c \
           castcore/cc_rtp.c castcore/cc_stream.c castcore/cc_fileserve.c castcore/cc_subs.c castcore/cc_avenc.c

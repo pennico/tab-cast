@@ -6,6 +6,7 @@
 
 #import <Foundation/Foundation.h>
 #import "chromecast.h"
+#import "convert.h"
 
 @interface TCFileCast : NSObject
 
@@ -16,6 +17,12 @@
 @property(nonatomic, readonly) NSURL *file, *subtitleFile;
 /** Subtitle files next to the film, best first. */
 @property(nonatomic, readonly) NSArray<NSURL *> *subtitleChoices;
+/** Text subtitles inside the film (when ffprobe is there), and the one in use. */
+@property(nonatomic, readonly) NSArray<TCInnerSubtitle *> *innerSubtitles;
+@property(nonatomic, readonly) TCInnerSubtitle *innerSubtitle;
+/** Converted live on this Mac (ffmpeg), and why. */
+@property(nonatomic, readonly) BOOL converting;
+@property(nonatomic, readonly) NSString *convertWhy, *conversionFailure;
 
 /** "Playing · 12:03 / 1:45:00" */
 - (NSString *)statusLine;
@@ -26,6 +33,8 @@
 - (double)duration;
 /** Another subtitle file (nil: none); the film is loaded again where it is. NO with a plain reason. */
 - (BOOL)useSubtitles:(NSURL *)file error:(NSString **)error;
+/** Subtitles from inside the film: extracted in the background, then the film is loaded again where it is. */
+- (void)useInnerSubtitle:(TCInnerSubtitle *)s done:(void (^)(NSString *error))done;
 /** Stops the film on the TV and the file server. */
 - (void)stop;
 /** The session is gone: only the file server stops. */

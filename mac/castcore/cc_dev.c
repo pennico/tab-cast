@@ -286,6 +286,8 @@ int cc_media_load(cc_dev *d, const cc_load *l, int timeout_ms) {
     cj_qstr(&o, l->url);
     cj_raw(&o, ",\"streamType\":\"%s\",\"contentType\":", l->live ? "LIVE" : "BUFFERED");
     cj_qstr(&o, l->content_type ? l->content_type : "video/mp4");
+    if (l->hls_segment_format) { cj_raw(&o, ",\"hlsSegmentFormat\":"); cj_qstr(&o, l->hls_segment_format); }
+    if (l->hls_video_segment_format) { cj_raw(&o, ",\"hlsVideoSegmentFormat\":"); cj_qstr(&o, l->hls_video_segment_format); }
     cj_raw(&o, ",\"metadata\":{\"metadataType\":0,\"title\":");
     cj_qstr(&o, l->title ? l->title : "");
     cj_raw(&o, "}");

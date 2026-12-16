@@ -196,6 +196,9 @@ static void test_range(void) {
     CHECK(cc_parse_range("items=0-1", 1000, &a, &b) == 0);
     CHECK(cc_parse_range("", 1000, &a, &b) == 0);
     CHECK(cc_parse_range("bytes=x", 1000, &a, &b) == 0);
+    CHECK(cc_fs_plain_name("seg00012.ts") && cc_fs_plain_name("index.m3u8") && cc_fs_plain_name("a-b_c.vtt"));
+    CHECK(!cc_fs_plain_name("") && !cc_fs_plain_name(".hidden") && !cc_fs_plain_name("..") && !cc_fs_plain_name("a/b"));
+    CHECK(!cc_fs_plain_name("../etc") && !cc_fs_plain_name("a%2fb") && !cc_fs_plain_name("a b") && !cc_fs_plain_name(NULL));
 }
 
 // Converts and checks the whole result (and the source/charset/cue count when given).
