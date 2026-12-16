@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../cc_fileserve.h"
 #include "../cc_json.h"
@@ -197,23 +198,154 @@ static void test_range(void) {
     CHECK(cc_parse_range("bytes=x", 1000, &a, &b) == 0);
 }
 
-static void test_subs(void) {
-    const char *srt = "\xEF\xBB\xBF" "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello, world\r\n\r\n2\r\n00:00:03,000 --> "
-                      "00:00:04,000\r\nB\xE8llo\r\n";  // not UTF-8: read as Latin-1
-    size_t n;
-    char *v = cc_subs_to_vtt(srt, strlen(srt), &n);
-    CHECK(v != NULL);
-    if (v) {
-        CHECK(!strncmp(v, "WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.500\nHello, world\n", 52));
-        CHECK(strstr(v, "B\xC3\xA8llo") != NULL);
-        CHECK(strlen(v) == n);
-        free(v);
+// Converts and checks the whole result (and the source/charset/cue count when given).
+static void subs_is(int line, const char *name, const char *in, size_t len, const char *want, const char *source,
+                    const char *charset, int cues) {
+    size_t n = 0;
+    cc_subs_info info;
+    char *v = cc_subs_convert(name, in, len, &n, &info);
+    checks++;
+    int ok = v && strlen(v) == n && (!want || !strcmp(v, want)) && (!source || !strcmp(info.source, source)) &&
+             (!charset || !strcmp(info.charset, charset)) && (cues < 0 || info.cues == cues);
+    if (!ok) {
+        fails++;
+        fprintf(stderr, "%s:%d: subtitles: got %s [%s, %s, %d]\n", __FILE__, line, v ? v : "(null)", info.source,
+                info.charset ? info.charset : "-", info.cues);
     }
-    const char *vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nx\n";
-    v = cc_subs_to_vtt(vtt, strlen(vtt), &n);
-    CHECK(v && !strcmp(v, vtt));
     free(v);
+}
+#define SUBS(name, text, want, source, charset, cues) subs_is(__LINE__, name, text, strlen(text), want, source, charset, cues)
+
+static void test_subs(void) {
+    // the tablet's SubtitlesTest, with WebVTT out
+    const char *srt = "1\r\n00:00:01,000 --> 00:00:03,000\r\nHvad s\xC3\xA5, S\xC3\xB8ren? \xC3\x86rlig talt\xE2\x80\xA6\r\n\r\n"
+                      "2\r\n00:00:04,000 --> 00:00:05,500\r\n\xC3\x87" "a va, gar\xC3\xA7on?\r\n";
+    const char *srt_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHvad s\xC3\xA5, S\xC3\xB8ren? \xC3\x86rlig talt\xE2\x80\xA6\n\n"
+                          "00:00:04.000 --> 00:00:05.500\n\xC3\x87" "a va, gar\xC3\xA7on?\n";
+    SUBS("Film.srt", srt, srt_vtt, "SubRip", "UTF-8", 2);
+    char bom[512];
+    snprintf(bom, sizeof bom, "\xEF\xBB\xBF%s", srt);
+    SUBS("Film.srt", bom, srt_vtt, "SubRip", "UTF-8", 2);
+    // Windows-1252 (and Latin-1): the same text in one byte per letter
+    const char *w1252 = "1\r\n00:00:01,000 --> 00:00:03,000\r\nHvad s\xE5, S\xF8ren? \xC6rlig talt\x85\r\n\r\n"
+                        "2\r\n00:00:04,000 --> 00:00:05,500\r\n\xC7" "a va, gar\xE7on?\r\n";
+    SUBS("Film.da.srt", w1252, srt_vtt, "SubRip", "Windows-1252", 2);
+    // UTF-16 with a BOM, both byte orders (and a character outside the BMP)
+    {
+        const char *t = "00:00:01,000 --> 00:00:02,000\nS\xC3\xB8ren \xF0\x9F\x98\x80\n";
+        unsigned char le[256], be[256];
+        size_t k = 2;
+        le[0] = 0xFF; le[1] = 0xFE; be[0] = 0xFE; be[1] = 0xFF;
+        for (const unsigned char *p = (const unsigned char *)t; *p;) {
+            unsigned cp, extra = *p < 0x80 ? 0 : *p < 0xE0 ? 1 : *p < 0xF0 ? 2 : 3;
+            cp = extra == 0 ? *p : extra == 1 ? *p & 0x1F : extra == 2 ? *p & 0x0F : *p & 0x07;
+            for (unsigned j = 1; j <= extra; j++) cp = cp << 6 | (p[j] & 0x3F);
+            p += extra + 1;
+            unsigned u[2], nu = 1;
+            if (cp >= 0x10000) { u[0] = 0xD800 + ((cp - 0x10000) >> 10); u[1] = 0xDC00 + ((cp - 0x10000) & 0x3FF); nu = 2; }
+            else u[0] = cp;
+            for (unsigned j = 0; j < nu; j++) {
+                le[k] = (unsigned char)u[j]; le[k + 1] = (unsigned char)(u[j] >> 8);
+                be[k] = (unsigned char)(u[j] >> 8); be[k + 1] = (unsigned char)u[j];
+                k += 2;
+            }
+        }
+        const char *want = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nS\xC3\xB8ren \xF0\x9F\x98\x80\n";
+        subs_is(__LINE__, "x.srt", (const char *)le, k, want, "SubRip", "UTF-16LE", 1);
+        subs_is(__LINE__, "x.srt", (const char *)be, k, want, "SubRip", "UTF-16BE", 1);
+        subs_is(__LINE__, "x.srt", (const char *)le, k - 1, NULL, "SubRip", "UTF-16LE", 1);  // an odd byte at the end
+    }
+    // the format comes from the content, then the name
+    SUBS("a.txt", "WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n", "WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n", "WebVTT", NULL, 1);
+    SUBS("a.vtt", "\n\nWEBVTT\n\n00:01.000 --> 00:02.000\nHi\n", "WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n", "WebVTT", NULL, 1);
+    SUBS("a.vtt", srt, srt_vtt, "SubRip", NULL, 2);
+    SUBS("a.ass", "[Script Info]\nTitle: x\n\n[Events]\nFormat: Layer, Start, End, Style, Text\n"
+                  "Dialogue: 0,0:00:01.00,0:00:02.00,Default,Hej, du\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHej, du\n", "SSA/ASS", NULL, 1);
+    // not subtitles
+    size_t n;
+    CHECK(cc_subs_convert("a.srt", "", 0, &n, NULL) == NULL);
+    CHECK(cc_subs_convert("a.srt", "just some text", 14, &n, NULL) == NULL);
     CHECK(cc_subs_to_vtt("just text", 9, &n) == NULL);
+    // SubRip variants
+    SUBS("a.srt", "1\n00:00:01.000 --> 00:00:03.000\nDot\n\n2\n00:00:04.5 --> 00:00:05.25\nTwo\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nDot\n\n00:00:04.500 --> 00:00:05.250\nTwo\n", NULL, NULL, 2);
+    SUBS("a.srt", "00:00:01,000 --> 00:00:03,000\nNo index\n\n00:00:04,000 --> 00:00:05,000\nTwo\nlines\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nNo index\n\n00:00:04.000 --> 00:00:05.000\nTwo\nlines\n", NULL, NULL, 2);
+    SUBS("a.srt", "7\n00:00:01,000 --> 00:00:02,000 X1:10 X2:20\n42\n", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n42\n", NULL, NULL, 1);
+    SUBS("a.srt", "5\r\n0:00:01.5 --> 0:00:02.75\r\nOne\r\n\r\n00:00:03,000 --> 00:00:04,000\r\nTwo\r\n\r\n"
+                  "9\r\n01:05.000 --> 01:06.000\r\nThree\r\n",
+         "WEBVTT\n\n00:00:01.500 --> 00:00:02.750\nOne\n\n00:00:03.000 --> 00:00:04.000\nTwo\n\n"
+         "00:01:05.000 --> 00:01:06.000\nThree\n", NULL, NULL, 3);
+    // cue text made safe for WebVTT: i/b/u kept, <font> dropped, '<' and '&' escaped, "-->" broken, sorted by start
+    SUBS("a.srt", "2\n00:00:05,000 --> 00:00:06,000\n<font color=\"red\">Red</font> <I>it</I> & a < b --> c\n\n"
+                  "1\n00:00:01,000 --> 00:00:02,000\nFirst\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nFirst\n\n00:00:05.000 --> 00:00:06.000\nRed <i>it</i> &amp; a &lt; b -> c\n",
+         NULL, NULL, 2);
+    // MicroDVD
+    SUBS("Film.sub", "{1}{1}25\n{25}{75}Hello|world\n{100}{150}{y:i}Leaning\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\nworld\n\n00:00:04.000 --> 00:00:06.000\n<i>Leaning</i>\n",
+         "MicroDVD, 25 fps", NULL, 2);
+    SUBS("Film.sub", "{0}{24}One\n", "WEBVTT\n\n00:00:00.000 --> 00:00:01.001\nOne\n", "MicroDVD, 23.976 fps", NULL, 1);
+    // SubViewer and SBV
+    SUBS("a.sub", "[INFORMATION]\n[TITLE]x\n[END INFORMATION]\n[SUBTITLE]\n00:00:01.00,00:00:03.50\nOne[br]Two\n\n"
+                  "00:00:04.00,00:00:05.00\nThree\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:03.500\nOne\nTwo\n\n00:00:04.000 --> 00:00:05.000\nThree\n", "SubViewer", NULL, 2);
+    SUBS("a.sbv", "0:00:01.000,0:00:02.500\nHi there\n\n0:00:03.000,0:00:04.000\nBye\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHi there\n\n00:00:03.000 --> 00:00:04.000\nBye\n", "SBV", NULL, 2);
+    // SAMI: the first language only; an empty block clears
+    SUBS("a.smi",
+         "<SAMI><HEAD><STYLE>.ENCC {Name: English;} .DACC {Name: Dansk;}</STYLE></HEAD><BODY>\n"
+         "<SYNC Start=1000><P Class=ENCC>Hello &amp; welcome<br>to the film\n<P Class=DACC>Hej og velkommen\n"
+         "<SYNC Start=3000><P Class=ENCC>&nbsp;\n<SYNC Start=4000><P Class=ENCC><i>S\xC3\xB8ren</i> says hi\n</BODY></SAMI>",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello &amp; welcome\nto the film\n\n"
+         "00:00:04.000 --> 00:00:08.000\n<i>S\xC3\xB8ren</i> says hi\n", "SAMI", NULL, 2);
+    // MPL2
+    SUBS("a.txt", "[10][30]One|/Two\n[40][]Three\n",
+         "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nOne\n<i>Two</i>\n\n00:00:04.000 --> 00:00:07.000\nThree\n", "MPL2", NULL, 2);
+    // TTML as it is
+    {
+        const char *ttml = "<?xml version=\"1.0\"?>\n<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>"
+                           "<p begin=\"00:00:01.000\" end=\"00:00:02.000\">One</p><p begin=\"00:00:03.000\" "
+                           "end=\"00:00:04.000\">Two</p></div></body></tt>\n";
+        size_t tn;
+        cc_subs_info info;
+        char *v = cc_subs_convert("a.dfxp", ttml, strlen(ttml), &tn, &info);
+        CHECK(v && !strcmp(v, ttml) && !strcmp(info.mime, "application/ttml+xml") && info.cues == 2);
+        free(v);
+        CHECK(cc_subs_to_vtt(ttml, strlen(ttml), &tn) == NULL);
+    }
+    // SSA: override tags, \N, italics, drawings skipped, the default v4+ field order without a Format line
+    SUBS("a.ass", "[Script Info]\n[Events]\n"
+                  "Dialogue: 0,0:00:02.50,0:00:04.00,Default,,0,0,0,,{\\an8}Top\\Nline, with comma\n"
+                  "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{\\i1}Slanted{\\i0} plain\n"
+                  "Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0\n",
+         "WEBVTT\n\n00:00:02.500 --> 00:00:04.000\nTop\nline, with comma\n\n00:00:05.000 --> 00:00:06.000\n<i>Slanted</i> plain\n",
+         "SSA/ASS", NULL, 2);
+    // picture subtitles are no text files
+    const char *idx = "# VobSub index file, v7 (do not modify this line!)\nsize: 720x576\n";
+    CHECK(cc_subs_convert("a.idx", idx, strlen(idx), &n, NULL) == NULL);
+    unsigned char vob[2048];
+    for (int i = 0; i < 2048; i++) vob[i] = (unsigned char)(0xBA + i);
+    CHECK(cc_subs_convert("a.sub", (const char *)vob, sizeof vob, &n, NULL) == NULL);
+    // big inputs stay linear: 4 MB of '<' (and of "<a") without '>' must not take long
+    {
+        size_t big = 4u << 20;
+        char *x = malloc(big + 64);
+        if (x) {
+            memcpy(x, "00:00:01,000 --> 00:00:02,000\n", 30);
+            for (size_t i = 30; i < big; i++) x[i] = (i & 1) ? '<' : 'a';
+            clock_t t0 = clock();
+            char *v = cc_subs_convert("a.srt", x, big, &n, NULL);
+            free(v);
+            memcpy(x, "<SAMI><BODY><SYNC Start=1><P Class=A>", 37);
+            for (size_t i = 37; i < big; i++) x[i] = "<p "[i % 3];
+            v = cc_subs_convert("a.smi", x, big, &n, NULL);
+            free(v);
+            CHECK((double)(clock() - t0) / CLOCKS_PER_SEC < 10);
+            free(x);
+        }
+    }
 }
 
 // The Cast Streaming nonce: AES-CTR with IV = aesIvMask XOR (frame id, big-endian, in bytes 8..11).

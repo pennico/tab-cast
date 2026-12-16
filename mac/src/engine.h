@@ -9,6 +9,8 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include "link.h"
 
+@class TCCastLink;
+
 typedef NS_ENUM(NSInteger, TCMode) {
     TCModeWindow,       // one window (also a full-screen one)
     TCModeScreen,       // the Mac's main screen
@@ -40,6 +42,14 @@ typedef NS_ENUM(NSInteger, TCQuality) {
  */
 - (BOOL)startOn:(TcLink *)link tvCodecs:(NSString *)tvCodecs mode:(TCMode)mode window:(SCWindow *)window
         quality:(TCQuality)quality muteMac:(BOOL)muteMac error:(NSString **)error;
+
+/**
+ * The same for a Chromecast (cast: connected): Cast Streaming to its built-in mirroring receiver, H.264 at 30 fps,
+ * Opus sound (AAC when the Mac's sound isn't at 48 kHz). Quality picks the size and the receiver's buffer: Film 1080p
+ * with 400 ms, Smooth 1080p with 200 ms, Light 720p with 100 ms (what the probe measured on a Chromecast 2nd gen).
+ */
+- (BOOL)startOnCast:(TCCastLink *)cast mode:(TCMode)mode window:(SCWindow *)window
+            quality:(TCQuality)quality muteMac:(BOOL)muteMac error:(NSString **)error;
 
 /** Stops (tells the TV), frees the capture, the tap and the virtual display; the link is the caller's again. */
 - (void)stop;

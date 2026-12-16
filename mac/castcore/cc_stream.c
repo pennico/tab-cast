@@ -477,12 +477,12 @@ int cs_frame(cs_sender *s, int kind, const uint8_t *data, size_t len, int key, u
     stream_t *st = &s->s[kind];
     pthread_mutex_lock(&s->mu);
     int drop = 0;
-    if (kind == CS_VIDEO && st->need_key && !key) drop = 1;
-    if (st->last_id - st->checkpoint >= MAX_UNACKED - 8) drop = 1;
+    if (kind == CS_VIDEO && st->need_key && !key) { drop = 1; st->st.drop_wait++; }
+    if (!drop && st->last_id - st->checkpoint >= MAX_UNACKED - 8) { drop = 1; st->st.drop_full++; }
     if (kind == CS_VIDEO && !drop && !key && st->checkpoint < st->last_id) {
         // Too much video in flight: the receiver would show it late anyway.
         slot_t *oldest = slot_for(st, st->checkpoint + 1);
-        if (oldest && rtp_ts - oldest->rtp_ts > (uint32_t)(s->cfg.target_delay_ms * 90 * 3 / 2 + 9000)) drop = 1;
+        if (oldest && (int32_t)(rtp_ts - oldest->rtp_ts) > s->cfg.target_delay_ms * 90 * 3 / 2 + 9000) { drop = 1; st->st.drop_late++; }
     }
     if (drop) {
         st->st.dropped++;

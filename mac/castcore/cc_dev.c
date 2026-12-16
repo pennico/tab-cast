@@ -62,7 +62,9 @@ static void on_media_status(cc_dev *d, cj_doc *j) {
     if (cj_int(j, cj_key(j, s, "mediaSessionId"), &id) == 0) d->media_session = id;
     cj_str(j, cj_key(j, s, "playerState"), d->player_state, sizeof d->player_state);
     if (cj_str(j, cj_key(j, s, "idleReason"), d->idle_reason, sizeof d->idle_reason) < 0) d->idle_reason[0] = 0;
-    if (cj_num(j, cj_key(j, s, "currentTime"), &v) == 0) d->current_time = v;
+    if (cj_num(j, cj_key(j, s, "currentTime"), &v) == 0) { d->current_time = v; d->media_at_ms = now_ms(); }
+    d->rate = cj_num(j, cj_key(j, s, "playbackRate"), &v) == 0 ? v : 1;
+    d->media_updates++;
     if (cj_num(j, cj_path(j, s, "media.duration"), &v) == 0) d->duration = v;
     int at = cj_key(j, s, "activeTrackIds");
     if (at >= 0) d->active_tracks = cj_count(j, at);
@@ -290,13 +292,15 @@ int cc_media_load(cc_dev *d, const cc_load *l, int timeout_ms) {
     if (l->subtitle_url) {
         cj_raw(&o, ",\"tracks\":[{\"trackId\":1,\"type\":\"TEXT\",\"subtype\":\"SUBTITLES\",\"trackContentId\":");
         cj_qstr(&o, l->subtitle_url);
-        cj_raw(&o, ",\"trackContentType\":\"text/vtt\",\"name\":\"Subtitles\",\"language\":");
+        cj_raw(&o, ",\"trackContentType\":");
+        cj_qstr(&o, l->subtitle_type ? l->subtitle_type : "text/vtt");
+        cj_raw(&o, ",\"name\":\"Subtitles\",\"language\":");
         cj_qstr(&o, l->subtitle_lang ? l->subtitle_lang : "en");
         cj_raw(&o, "}],\"textTrackStyle\":{\"backgroundColor\":\"#00000000\",\"edgeType\":\"OUTLINE\","
                    "\"edgeColor\":\"#000000FF\",\"foregroundColor\":\"#FFFFFFFF\",\"fontScale\":1.0}");
     }
     cj_raw(&o, "}");
-    if (l->subtitle_url) cj_raw(&o, ",\"activeTrackIds\":[1]");
+    if (l->subtitle_url) cj_raw(&o, ",\"activeTrackIds\":[%s]", l->subtitles_off ? "" : "1");
     if (o.overflow) return -1;
     char type[64];
     if (cc_dev_request(d, NS_MEDIA, d->transport_id, timeout_ms, type, sizeof type, NULL, "%s", media) < 0) return -1;
@@ -342,4 +346,13 @@ int cc_media_subtitles(cc_dev *d, int on) {
                        d->media_session, on ? "1" : "") < 0)
         return -1;
     return strcmp(type, "MEDIA_STATUS") == 0 ? 0 : -1;
+}
+
+long long cc_dev_now_ms(void) { return now_ms(); }
+
+double cc_media_position(const cc_dev *d) {
+    double t = d->current_time;
+    if (!strcmp(d->player_state, "PLAYING") && d->media_at_ms > 0) t += (double)(now_ms() - d->media_at_ms) / 1000.0 * (d->rate > 0 ? d->rate : 1);
+    if (d->duration > 0 && t > d->duration) t = d->duration;
+    return t;
 }

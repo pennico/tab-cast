@@ -31,7 +31,10 @@ typedef struct {
     long long media_session;
     char player_state[32], idle_reason[64];
     double current_time, duration;
+    long long media_at_ms;  // when current_time was reported (monotonic ms, the clock of cc_dev_now_ms)
+    double rate;          // playbackRate
     int active_tracks;    // how many active track ids
+    long media_updates;   // counts MEDIA_STATUS messages (to notice a change)
     char err[256];
 } cc_dev;
 
@@ -61,8 +64,10 @@ typedef struct {
     const char *url;
     const char *content_type;   // "video/mp4", "application/x-mpegURL", ...
     const char *title;
-    const char *subtitle_url;   // WebVTT, or NULL
+    const char *subtitle_url;   // WebVTT (or TTML), or NULL
+    const char *subtitle_type;  // "text/vtt" (NULL) or "application/ttml+xml"
     const char *subtitle_lang;  // "en", ...
+    int subtitles_off;          // load the track but don't show it
     double start;               // seconds
     int live;                   // streamType LIVE instead of BUFFERED
 } cc_load;
@@ -75,5 +80,8 @@ int cc_media_seek(cc_dev *d, double seconds);
 int cc_media_status(cc_dev *d);
 // Turns the subtitle track (id 1) on or off.
 int cc_media_subtitles(cc_dev *d, int on);
+// Where the media is now: current_time moved on by the time since it was reported while PLAYING.
+double cc_media_position(const cc_dev *d);
+long long cc_dev_now_ms(void);
 
 #endif

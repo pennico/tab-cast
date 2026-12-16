@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Tab Cast for Mac: a menu-bar app for Tab Cast TV. Universal (Apple silicon and Intel), macOS 13+.
+# Tab Cast for Mac: a menu-bar app for Tab Cast TV and Chromecasts without Google TV. Universal (Apple silicon and Intel), macOS 13+.
 #   make            build "build/Tab Cast.app"
 #   make test       the C tests (send queue), with sanitizers
 #   make install    copy to ~/Applications as the only registered copy (tools/mac-install.sh)
 
 CC      = clang
-CFLAGS  = -O2 -Wall -Wextra -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 -Isrc
+ARCH    = -arch arm64 -arch x86_64 -mmacosx-version-min=13.0
+CFLAGS  = -O2 -Wall -Wextra -fobjc-arc $(ARCH) -Isrc -Icastcore
 LIBS    = -framework Foundation -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
           -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreAudio \
-          -framework ApplicationServices -framework IOKit -framework Security
-SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/link.c src/sendq.c
-HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h
+          -framework ApplicationServices -framework UniformTypeIdentifiers -framework IOKit -framework Security -framework AudioToolbox -framework Network
+SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/link.c src/sendq.c
+HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h src/chromecast.h src/filecast.h castcore/*.h
+# castcore: the Chromecast sender in plain C (castcore/README.md), built on its own (no ARC, its own warnings).
+CORE    = castcore/cc_json.c castcore/cc_proto.c castcore/cc_chan.c castcore/cc_discover.c castcore/cc_dev.c \
+          castcore/cc_rtp.c castcore/cc_stream.c castcore/cc_fileserve.c castcore/cc_subs.c castcore/cc_avenc.c
+COREOBJ = $(patsubst castcore/%.c,build/core/%.o,$(CORE))
 APP     = build/Tab Cast.app
 
 # Signed with the local code-signing identity when the login keychain has one: macOS then ties the screen, sound,
@@ -22,9 +27,13 @@ endif
 
 all: build/app.stamp
 
-build/tabcast: $(SRCS) $(HDRS)
+build/core/%.o: castcore/%.c castcore/*.h
+	@mkdir -p build/core
+	$(CC) -O2 -Wall -Wextra -Wno-unused-parameter $(ARCH) -c -o $@ $<
+
+build/tabcast: $(SRCS) $(HDRS) $(COREOBJ)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LIBS)
+	$(CC) $(CFLAGS) -o $@ $(SRCS) $(COREOBJ) $(LIBS)
 
 # A stamp file: make can't name a target with a space ("Tab Cast.app").
 build/app.stamp: build/tabcast Info.plist Resources/AppIcon.icns
@@ -39,6 +48,7 @@ test:
 	@mkdir -p build
 	$(CC) -O1 -g -Wall -Wextra -fsanitize=address,undefined -o build/test_sendq tests/test_sendq.c src/sendq.c
 	./build/test_sendq
+	$(MAKE) -C castcore test
 
 install: build/app.stamp
 	tools/mac-install.sh "$(APP)"

@@ -11,6 +11,8 @@
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 #include "sendq.h"
+#import "chromecast.h"
+#include "cc_avenc.h"
 
 // ------------------------------------------------------------------------------------------------ virtual display
 // CGVirtualDisplay: CoreGraphics, undocumented (also used by BetterDisplay, DeskPad and Chromium's tests). Looked up
@@ -96,6 +98,18 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
     AudioDeviceIOProcID _ioProc;
     BOOL _soundFromStream;
     double _soundRate;
+    // a Chromecast (instead of the link and the send queue)
+    TCCastLink *_castLink;
+    cs_sender *_cs;
+    cc_aenc *_aenc;
+    int _aAnchored;
+    uint64_t _aIdx0;
+    uint32_t _aRtp0;
+    CVPixelBufferRef _lastPx;      // the newest picture, re-sent when the screen stands still (video queue only)
+    uint64_t _lastEncUs;
+    dispatch_source_t _refresh;
+    long _lastDropped, _lastLate, _logTick;
+    _Atomic long _pushed;
     // status
     NSTimer *_tick;
     long _lastEncoded, _lastBytes, _lastBehind;
@@ -125,6 +139,16 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
 
 - (BOOL)startOn:(TcLink *)link tvCodecs:(NSString *)tvCodecs mode:(TCMode)mode window:(SCWindow *)window
         quality:(TCQuality)quality muteMac:(BOOL)muteMac error:(NSString **)error {
+    return [self start:link cast:nil tvCodecs:tvCodecs mode:mode window:window quality:quality muteMac:muteMac error:error];
+}
+
+- (BOOL)startOnCast:(TCCastLink *)cast mode:(TCMode)mode window:(SCWindow *)window
+            quality:(TCQuality)quality muteMac:(BOOL)muteMac error:(NSString **)error {
+    return [self start:NULL cast:cast tvCodecs:@"h264" mode:mode window:window quality:quality muteMac:muteMac error:error];
+}
+
+- (BOOL)start:(TcLink *)link cast:(TCCastLink *)cast tvCodecs:(NSString *)tvCodecs mode:(TCMode)mode window:(SCWindow *)window
+      quality:(TCQuality)quality muteMac:(BOOL)muteMac error:(NSString **)error {
     if (_casting) [self stop];
     NSString *err = nil;
     SCShareableContent *content = shareable(&err);
@@ -133,6 +157,14 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
     int height = quality == TCQualityLight ? 720 : 1080;
     _fps = quality == TCQualityFilm ? 60 : 30;
     _targetBps = quality == TCQualityFilm ? 12000000 : quality == TCQualitySmooth ? 8000000 : 5000000;
+    int castDelay = 0;
+    _castLink = cast;
+    if (cast) {
+        // A Chromecast: 30 fps at most; the sizes, bit rates and buffers the probe passed with on a 2nd gen.
+        _fps = 30;
+        _targetBps = quality == TCQualityLight ? 4000000 : 6000000;
+        castDelay = quality == TCQualityFilm ? 400 : quality == TCQualitySmooth ? 200 : 100;
+    }
 
     SCContentFilter *filter = nil;
     double srcW = 0, srcH = 0;
@@ -173,16 +205,23 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
     BOOL tvHevc = [tvCodecs containsString:@"hevc"], tvH264 = [tvCodecs containsString:@"h264"];
     if (!(tvHevc || tvH264)) { [self dropVirtual]; *error = @"This Tab Cast TV is too old for the Mac: update it on the TV"; return NO; }
     if (!(tvHevc && [self makeEncoder:YES width:w height:h]) && !(tvH264 && [self makeEncoder:NO width:w height:h])) {
-        [self dropVirtual]; *error = @"This Mac has no hardware video encoder Tab Cast can use"; return NO;
+        [self dropVirtual]; _castLink = nil;
+        *error = cast ? @"This Mac has no hardware H.264 encoder, which a Chromecast needs" : @"This Mac has no hardware video encoder Tab Cast can use";
+        return NO;
     }
 
     _link = link;
-    _q = sq_new(sendOnLink, behind, (__bridge void *)self, 1500000, 50); // ~1 s of picture at 12 Mbit/s; ~1 s of sound
+    if (link) _q = sq_new(sendOnLink, behind, (__bridge void *)self, 1500000, 50); // ~1 s of picture at 12 Mbit/s; ~1 s of sound
     atomic_store(&_encoded, 0); atomic_store(&_bytes, 0);
     _lastEncoded = _lastBytes = _lastBehind = 0; _cleanSeconds = 0;
+    _lastDropped = _lastLate = 0; _lastEncUs = 0; _aAnchored = 0;
+    _videoQueue = dispatch_queue_create("tabcast.video", DISPATCH_QUEUE_SERIAL);
+    _audioQueue = dispatch_queue_create("tabcast.audio", DISPATCH_QUEUE_SERIAL);
 
-    // Sound first (its format goes in AUDIO_CONFIG).
+    // Sound first (its format goes in AUDIO_CONFIG, or in the Chromecast's OFFER).
     _soundFromStream = ![self startTapForPid:soundPid bundle:soundBundle mute:muteMac];
+    if (_soundFromStream) _soundRate = 48000;
+    if (cast && ![self startMirroring:w height:h delay:castDelay error:error]) { [self teardown]; return NO; }
 
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = w; cfg.height = h;
@@ -193,22 +232,21 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
     cfg.scalesToFit = YES;
     if (_soundFromStream) {
         cfg.capturesAudio = YES; cfg.sampleRate = 48000; cfg.channelCount = 2; cfg.excludesCurrentProcessAudio = YES;
-        _soundRate = 48000;
     }
     _stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
-    _videoQueue = dispatch_queue_create("tabcast.video", DISPATCH_QUEUE_SERIAL);
-    _audioQueue = dispatch_queue_create("tabcast.audio", DISPATCH_QUEUE_SERIAL);
     NSError *e = nil;
     if (![_stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:_videoQueue error:&e] ||
         (_soundFromStream && ![_stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:_audioQueue error:&e])) {
         [self teardown]; *error = [NSString stringWithFormat:@"Can't capture: %@", e.localizedDescription]; return NO;
     }
 
-    char cfgv[200];
-    snprintf(cfgv, sizeof cfgv, "codec=%s\nw=%d\nh=%d\nsource=mac", _hevc ? "hevc" : "h264", w, h);
-    sq_control(_q, TC_VIDEO_CONFIG, cfgv, strlen(cfgv));
-    snprintf(cfgv, sizeof cfgv, "codec=pcm_s16le\nrate=%d\nchannels=2", (int)_soundRate);
-    sq_control(_q, TC_AUDIO_CONFIG, cfgv, strlen(cfgv));
+    if (_q) {
+        char cfgv[200];
+        snprintf(cfgv, sizeof cfgv, "codec=%s\nw=%d\nh=%d\nsource=mac", _hevc ? "hevc" : "h264", w, h);
+        sq_control(_q, TC_VIDEO_CONFIG, cfgv, strlen(cfgv));
+        snprintf(cfgv, sizeof cfgv, "codec=pcm_s16le\nrate=%d\nchannels=2", (int)_soundRate);
+        sq_control(_q, TC_AUDIO_CONFIG, cfgv, strlen(cfgv));
+    }
 
     dispatch_semaphore_t started = dispatch_semaphore_create(0);
     __block NSError *startErr = nil;
@@ -217,15 +255,17 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
     if (startErr) { [self teardown]; *error = [NSString stringWithFormat:@"Capture didn't start: %@", startErr.localizedDescription]; return NO; }
 
     _casting = YES;
+    if (_cs) [self startRefresh];
     _lastTick = ((double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
     _tick = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
-    NSLog(@"Tab Cast: casting %@ %dx%d %@ %d fps %.1f Mbit/s, sound %@", _what, w, h, _hevc ? @"HEVC" : @"H.264", _fps,
-          _bps / 1e6, _soundFromStream ? @"from the stream (not muted)" : (muteMac ? @"tapped, muted on the Mac" : @"tapped"));
+    NSLog(@"Tab Cast: casting %@ %dx%d %@ %d fps %.1f Mbit/s%@, sound %@", _what, w, h, _hevc ? @"HEVC" : @"H.264", _fps,
+          _bps / 1e6, cast ? [NSString stringWithFormat:@" to the Chromecast %@ (%d ms buffer)", cast.device.name, castDelay] : @"",
+          _soundFromStream ? @"from the stream (not muted)" : (muteMac ? @"tapped, muted on the Mac" : @"tapped"));
     return YES;
 }
 
 - (void)stop {
-    if (!_casting && !_q) return;
+    if (!_casting && !_q && !_cs) return;
     if (_q) sq_control(_q, TC_STATE, "mirror=off", 10);
     [self teardown];
 }
@@ -240,9 +280,17 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
         _stream = nil;
     }
     [self stopTap];
+    if (_refresh) {
+        dispatch_source_cancel(_refresh);
+        _refresh = nil;
+    }
+    if (_videoQueue) dispatch_sync(_videoQueue, ^{ if (self->_lastPx) { CVPixelBufferRelease(self->_lastPx); self->_lastPx = NULL; } });
     if (_session) { VTCompressionSessionCompleteFrames(_session, kCMTimeInvalid); VTCompressionSessionInvalidate(_session); CFRelease(_session); _session = NULL; }
     if (_q) { sq_free(_q); _q = NULL; } // sends what is left (the TV's "mirror=off" first)
     _link = NULL;
+    if (_cs) { _cs = NULL; [_castLink stopMirroring]; } // the streams and the receiver app; the session stays the caller's
+    if (_aenc) { cc_aenc_free(_aenc); _aenc = NULL; }
+    _castLink = nil;
     [self dropVirtual];
 }
 
@@ -254,6 +302,7 @@ static void fitBox(double srcW, double srcH, int height, int *w, int *h) {
 
 - (void)tick {
     if (!_casting) return;
+    if (_cs) { [self castTick]; return; }
     SqStats s = sq_stats(_q);
     if (s.broken || !tc_alive(_link)) { [self teardown]; if (self.onEnded) self.onEnded(@"The TV went away"); return; }
     CFTimeInterval now = ((double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9), dt = now - _lastTick;
@@ -302,7 +351,7 @@ static void behind(void *ctx) {
 static void encoded(void *ref, void *frameRef, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
     (void)frameRef;
     TCEngine *e = (__bridge TCEngine *)ref;
-    if (status != noErr || !sb || (flags & kVTEncodeInfo_FrameDropped) || !e->_q) return;
+    if (status != noErr || !sb || (flags & kVTEncodeInfo_FrameDropped) || !(e->_q || e->_cs)) return;
     int key = 1;
     CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     if (att && CFArrayGetCount(att) > 0) key = !CFDictionaryContainsKey(CFArrayGetValueAtIndex(att, 0), kCMSampleAttachmentKey_NotSync);
@@ -336,7 +385,8 @@ static void encoded(void *ref, void *frameRef, OSStatus status, VTEncodeInfoFlag
     atomic_fetch_add(&e->_encoded, 1);
     atomic_fetch_add(&e->_bytes, (long)n);
     int64_t pts = (int64_t)(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)) * 1e6);
-    sq_video(e->_q, TC_VIDEO, buf, n, key, pts);
+    if (e->_cs) cs_frame(e->_cs, CS_VIDEO, buf, n, key, cs_rtp_for(e->_cs, CS_VIDEO, (uint64_t)pts), (uint64_t)pts);
+    else sq_video(e->_q, TC_VIDEO, buf, n, key, pts);
 }
 
 - (BOOL)makeEncoder:(BOOL)hevc width:(int)w height:(int)h {
@@ -357,7 +407,7 @@ static void encoded(void *ref, void *frameRef, OSStatus status, VTEncodeInfoFlag
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(_fps));
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_ProfileLevel,
                          hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
-    int bps = hevc ? _targetBps : _targetBps * 5 / 4; // H.264 needs about a quarter more for the same picture
+    int bps = hevc || _castLink ? _targetBps : _targetBps * 5 / 4; // H.264 needs about a quarter more for the same picture
     _targetBps = bps;
     [self setBitrate:bps];
     VTCompressionSessionPrepareToEncodeFrames(_session);
@@ -380,12 +430,25 @@ static void encoded(void *ref, void *frameRef, OSStatus status, VTEncodeInfoFlag
     }
     CVImageBufferRef px = CMSampleBufferGetImageBuffer(sb);
     if (!px || !_session) return;
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+    if (_cs) {
+        if (_lastPx) CVPixelBufferRelease(_lastPx);
+        _lastPx = CVPixelBufferRetain(px);
+        uint64_t us = (uint64_t)(CMTimeGetSeconds(pts) * 1e6);
+        if (us <= _lastEncUs) return; // never twice at one time
+        _lastEncUs = us;
+    }
+    [self encode:px at:pts];
+}
+
+/** Encodes one picture (video queue), a key frame when the TV asked for one. */
+- (void)encode:(CVPixelBufferRef)px at:(CMTime)pts {
     CFDictionaryRef props = NULL;
-    if (atomic_exchange(&_forceKey, 0)) {
+    if (atomic_exchange(&_forceKey, 0) | (_cs && cs_want_key(_cs))) {
         const void *k[] = { kVTEncodeFrameOptionKey_ForceKeyFrame }, *v[] = { kCFBooleanTrue };
         props = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
-    VTCompressionSessionEncodeFrame(_session, px, CMSampleBufferGetPresentationTimeStamp(sb), kCMTimeInvalid, props, NULL, NULL);
+    VTCompressionSessionEncodeFrame(_session, px, pts, kCMTimeInvalid, props, NULL, NULL);
     if (props) CFRelease(props);
 }
 
@@ -403,7 +466,7 @@ static void encoded(void *ref, void *frameRef, OSStatus status, VTEncodeInfoFlag
 
 /** Float frames (interleaved or one buffer per channel) as 16-bit interleaved stereo PCM to the TV. */
 - (void)sendFloat:(const AudioBufferList *)abl frames:(size_t)frames channels:(int)ch planar:(BOOL)planar pts:(int64_t)pts {
-    if (!_q || frames == 0 || ch < 1) return;
+    if (!(_q || _aenc) || frames == 0 || ch < 1) return;
     int16_t pcm[frames * 2];
     for (size_t f = 0; f < frames; f++) for (int c = 0; c < 2; c++) {
         int src = ch == 1 ? 0 : c;
@@ -411,7 +474,8 @@ static void encoded(void *ref, void *frameRef, OSStatus status, VTEncodeInfoFlag
         if (v > 1) v = 1; else if (v < -1) v = -1;
         pcm[f * 2 + c] = (int16_t)(v * 32767);
     }
-    sq_audio(_q, TC_AUDIO, pcm, frames * 4, pts);
+    if (_aenc) { cc_aenc_push(_aenc, pcm, (int)frames, (uint64_t)pts); atomic_fetch_add(&_pushed, (long)frames); }
+    else sq_audio(_q, TC_AUDIO, pcm, frames * 4, pts);
 }
 
 - (void)streamSound:(CMSampleBufferRef)sb {
@@ -514,6 +578,99 @@ static NSArray<NSNumber *> *processObjects(pid_t pid, NSString *bundle) {
         AudioHardwareDestroyAggregateDevice(_aggregate); _aggregate = 0;
     }
     if (_tap) { if (@available(macOS 14.2, *)) AudioHardwareDestroyProcessTap(_tap); _tap = 0; }
+}
+
+// ---------------------------------------------------------------------------- a Chromecast (Cast Streaming)
+
+/** A sound packet: its RTP time follows the sample count, re-anchored to the capture clock when it drifts 20 ms. */
+static void castSound(void *ctx, const uint8_t *data, size_t len, uint64_t us, uint64_t idx) {
+    TCEngine *e = (__bridge TCEngine *)ctx;
+    cs_sender *s = e->_cs;
+    if (!s) return;
+    uint32_t actual = cs_rtp_for(s, CS_AUDIO, us);
+    uint32_t expect = e->_aRtp0 + (uint32_t)(idx - e->_aIdx0);
+    if (!e->_aAnchored || abs((int32_t)(actual - expect)) > (int)(e->_soundRate / 50)) {
+        e->_aAnchored = 1;
+        e->_aIdx0 = idx;
+        e->_aRtp0 = actual;
+        expect = actual;
+    }
+    cs_frame(s, CS_AUDIO, data, len, 1, expect, us);
+}
+
+/** The sound encoder (Opus at 48 kHz, else AAC at the Mac's rate), then the receiver app and the OFFER. */
+- (BOOL)startMirroring:(int)w height:(int)h delay:(int)delay error:(NSString **)error {
+    char err[300];
+    const char *codec = NULL;
+    int rate = (int)_soundRate;
+    if (rate == 48000 && (_aenc = cc_aenc_new("opus", rate, 2, 128000, castSound, (__bridge void *)self, err, sizeof err))) codec = "opus";
+    else if ((_aenc = cc_aenc_new("aac", rate, 2, 160000, castSound, (__bridge void *)self, err, sizeof err))) codec = "aac";
+    else NSLog(@"Tab Cast: no sound encoder for the Chromecast (%s): casting without sound", err);
+    cs_config cfg = {
+        .audio_codec = codec, .audio_rate = rate, .audio_channels = 2, .audio_bitrate = strcmp(codec ?: "", "aac") ? 128000 : 160000,
+        .video_codec = "h264", .width = w, .height = h, .fps = _fps, .video_max_bitrate = _targetBps,
+        .target_delay_ms = delay, .android_hack = 1,
+    };
+    NSString *why = nil;
+    cs_sender *s = [_castLink startMirroring:&cfg error:&why];
+    if (!s) { *error = why; return NO; }
+    if (codec && !cs_has(s, CS_AUDIO)) { cc_aenc_free(_aenc); _aenc = NULL; NSLog(@"Tab Cast: the Chromecast took no sound"); }
+    NSLog(@"Tab Cast: Chromecast sound %s at %d Hz (%s)", codec ?: "none", rate, _aenc ? "on" : "off");
+    _cs = s;
+    return YES;
+}
+
+/** A still screen gives no new pictures: the last one again after 200 ms, so a lost frame or a key-frame request is answered. */
+- (void)startRefresh {
+    _refresh = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _videoQueue);
+    dispatch_source_set_timer(_refresh, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+    __weak TCEngine *weak = self;
+    dispatch_source_set_event_handler(_refresh, ^{
+        TCEngine *e = weak;
+        if (!e || !e->_casting || !e->_cs || !e->_lastPx || !e->_session) return;
+        // Capture times run a little ahead of the clock (the screen's next refresh): never go back behind the last one.
+        uint64_t now = cs_now_us();
+        if ((int64_t)(now - e->_lastEncUs) < 200000) return;
+        e->_lastEncUs = now;
+        [e encode:e->_lastPx at:CMTimeMake((int64_t)now, 1000000)];
+    });
+    dispatch_resume(_refresh);
+}
+
+/** Once a second while casting to a Chromecast: the status line, the bit rate, and whether the receiver still listens. */
+- (void)castTick {
+    cs_stats st;
+    cs_get_stats(_cs, &st);
+    const cs_stream_stats *v = &st.s[CS_VIDEO];
+    CFTimeInterval now = ((double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9), dt = now - _lastTick;
+    _lastTick = now;
+    // Frames go out but nothing comes back: another sender joined the mirroring receiver (it switches over without a
+    // word), or the Chromecast is gone.
+    if (v->frames > 0 && st.last_rtcp_age_ms > 4000) {
+        NSString *name = _castLink.device.name ?: @"the Chromecast";
+        [self teardown];
+        if (self.onEnded) self.onEnded([NSString stringWithFormat:@"%@ stopped answering (another device may have taken it over)", name]);
+        return;
+    }
+    double fps = (v->frames - _lastEncoded) / dt, mbps = (v->bytes - _lastBytes) * 8 / 1e6 / dt;
+    _lastEncoded = v->frames; _lastBytes = v->bytes;
+    // The bit rate follows the receiver: down a quarter when frames were dropped or played late, back up slowly.
+    BOOL trouble = v->dropped > _lastDropped || v->late > _lastLate || v->in_flight > _fps;
+    _lastDropped = v->dropped; _lastLate = v->late;
+    if (trouble) { _cleanSeconds = 0; [self setBitrate:MAX(2000000, _bps * 3 / 4)]; }
+    else if (++_cleanSeconds >= 5 && _bps < _targetBps) { _cleanSeconds = 0; [self setBitrate:MIN(_targetBps, _bps * 11 / 10)]; }
+    NSString *line = [NSString stringWithFormat:@"Casting %@ to %@ · %.0f fps · %.1f Mbit/s · %@", _what, _castLink.device.name, fps, mbps,
+                      st.rtt_ms > 0 ? [NSString stringWithFormat:@"%d ms", st.rtt_ms] : @"…"];
+    if (self.onStatus) self.onStatus(line);
+    if (++_logTick % 10 == 0) {
+        const cs_stream_stats *a = &st.s[CS_AUDIO];
+        NSLog(@"Tab Cast: Chromecast video %ld frames, %ld dropped (full %ld, late %ld, for a key frame %ld), played %ld, "
+              @"late %ld (max %d ms), %d in flight, %.1f Mbit/s target; sound %ld samples in, %ld frames, played %ld, late %ld; "
+              @"rtt %d ms, resent %ld, key frames asked %ld",
+              v->frames, v->dropped, v->drop_full, v->drop_late, v->drop_wait, v->played, v->late, v->late_max_ms, v->in_flight,
+              _bps / 1e6, atomic_load(&_pushed), a->frames, a->played, a->late, st.rtt_ms, v->retransmits + a->retransmits,
+              st.key_requests);
+    }
 }
 
 // ---------------------------------------------------------------------------- virtual display

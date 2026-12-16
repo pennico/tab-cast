@@ -68,8 +68,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     case 5: {
         size_t n;
-        char *v = cc_subs_to_vtt((const char *)data, size, &n);
-        if (v && strlen(v) != n) abort();
+        static const char *names[] = {NULL, "a.srt", "a.vtt", "a.ass", "a.sub", "a.smi", "a.txt"};
+        cc_subs_info info;
+        char *v = cc_subs_convert(names[size % 7], (const char *)data, size, &n, &info);
+        if (v && (strlen(v) != n || info.cues <= 0)) abort();
         free(v);
         break;
     }
@@ -90,6 +92,14 @@ static const struct { const char *s; size_t n; } seeds[] = {
     SEED("\x03\x80\x60\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\xc1\x05\x00\x00\x00\x02\x05\x04\x02\x01\x90" "abc"),
     SEED("\x04" "bytes=100-200"),
     SEED("\x05" "1\r\n00:00:01,000 --> 00:00:02,000\r\nHi\r\n"),
+    SEED("\x05" "WEBVTT\n\n00:01.000 --> 00:02.000\n<i>Hi</i> & <b>you</b>\n"),
+    SEED("\x05" "[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:01.00,0:00:02.00,D,{\\i1}a\\Nb\n"),
+    SEED("\x05" "{1}{1}25\n{25}{75}Hello|world\n{100}{150}{y:i}Leaning\n"),
+    SEED("\x05" "[10][30]One|/Two\n[40][]Three\n"),
+    SEED("\x05" "00:00:01.00,00:00:03.50\nOne[br]Two\n\n0:00:04.000,0:00:05.000\nThree\n"),
+    SEED("\x05" "<SAMI><BODY><SYNC Start=1000><P Class=E>A &amp; b<br>c<P Class=D>x\n<SYNC Start=3000><P Class=E>&#246;&nbsp;\n</BODY>"),
+    SEED("\x05" "<tt xmlns=\"x\"><body><p begin=\"1s\">a</p></body></tt>"),
+    SEED("\x05" "\xff\xfe" "0\x00:\x000\x000\x00:\x000\x001\x00 \x00-\x00-\x00>\x00 \x000\x00:\x000\x002\x00\n\x00x\x00"),
 };
 
 int main(int argc, char **argv) {

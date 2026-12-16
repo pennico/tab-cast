@@ -13,9 +13,10 @@
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHumanReadableCopyright</key><string>GPL-3.0-or-later</string>
-    <key>NSScreenCaptureUsageDescription</key><string>Tab Cast sends the window or screen you choose to Tab Cast TV.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Tab Cast sends the window or screen you choose to the TV.</string>
     <key>NSAudioCaptureUsageDescription</key><string>Tab Cast sends the sound of what you cast to the TV and mutes it on this Mac.</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Tab Cast talks to Tab Cast TV on your network.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Tab Cast talks to Tab Cast TV and Chromecasts on your network.</string>
+    <key>NSBonjourServices</key><array><string>_googlecast._tcp</string></array>
     <key>NSAppleEventsUsageDescription</key><string>Tab Cast reads the address of the front tab of your browser to open it on the TV.</string>
 </dict>
 </plist>

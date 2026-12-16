@@ -41,6 +41,7 @@ typedef struct {
     int receiver_delay_ms;     // the playout delay the receiver reports using
     int fraction_lost;         // 0..255 from the last receiver report
     long nacked_packets;
+    long drop_full, drop_late, drop_wait;  // why frames were dropped: too many unacknowledged, too old, waiting for a key frame
 } cs_stream_stats;
 
 typedef struct {

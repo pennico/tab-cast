@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Tab Cast for Mac: a menu-bar app for Tab Cast TV.
+// Tab Cast for Mac: a menu-bar app for Tab Cast TV and for Chromecasts without Google TV.
 //   Send this tab to the TV   the TV's own browser opens the page and plays its video (the Mac does nothing more)
 //   Cast a window / the whole screen / the TV as a second screen   the picture and sound go to the TV (engine.m)
-// One TV, reached by its address (shown on Tab Cast TV's start screen), paired once with the code the TV shows.
+// The TV is either Tab Cast TV, reached by its address (shown on its start screen) and paired once with the code it
+// shows, or a Chromecast found on the Wi-Fi (chromecast.m: its built-in receivers, no app of ours on it).
 
 #import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "engine.h"
 #import "macos.h"
 #import "check.h"
+#import "chromecast.h"
+#import "filecast.h"
 #include "link.h"
 
 static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQuality = @"quality",
                 *const kMute = @"muteMac", *const kScreenOn = @"screenOn";
+// The chosen TV: "tv" (Tab Cast TV at kHost) or "cast" (the Chromecast below, found again by its id).
+static NSString *const kTarget = @"target", *const kCastId = @"castId", *const kCastName = @"castName",
+                *const kCastModel = @"castModel", *const kCastIp = @"castIp", *const kCastPort = @"castPort";
 
 @interface TCApp : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @end
@@ -21,6 +28,9 @@ static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQu
     NSStatusItem *_item;
     TCEngine *_engine;
     TcLink *_link;
+    TCCastFinder *_finder;
+    TCCastLink *_cast;          // the Chromecast session while casting to one
+    TCFileCast *_file;          // a film playing on the Chromecast
     NSString *_status;          // the last status line while casting, or a note
     NSArray<SCWindow *> *_windows;
 }
@@ -32,11 +42,22 @@ static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQu
     __weak TCApp *weak = self;
     _engine.onStatus = ^(NSString *line) { TCApp *s = weak; if (s) s->_status = line; };
     _engine.onEnded = ^(NSString *why) { [weak castEnded:why]; };
+    _finder = [TCCastFinder new];
+    [_finder refreshIfOlderThan:0];
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     [self setIcon:NO];
     NSMenu *m = [NSMenu new];
     m.delegate = self;
     _item.menu = m;
+    // For tests and support: `open -n "Tab Cast.app" --args -castOnLaunch screen` (or second, or a file's full path)
+    // casts to the chosen TV after a few seconds, without the menu. Not remembered.
+    NSString *auto_ = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"castOnLaunch"];
+    if ([auto_ hasPrefix:@"/"])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self playFile:[NSURL fileURLWithPath:auto_]]; });
+    else if ([auto_ isEqualToString:@"screen"] || [auto_ isEqualToString:@"second"])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [self startCast:[auto_ isEqualToString:@"screen"] ? TCModeScreen : TCModeSecondScreen window:nil];
+        });
 }
 
 - (void)setIcon:(BOOL)casting {
@@ -61,13 +82,69 @@ static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQu
     i.enabled = NO;
 }
 
+/** The chosen TV is a Chromecast. */
+- (BOOL)onCast { return [[NSUserDefaults.standardUserDefaults stringForKey:kTarget] isEqualToString:@"cast"] &&
+                        [NSUserDefaults.standardUserDefaults stringForKey:kCastId] != nil; }
+
+/** Some TV is chosen (a Chromecast, or Tab Cast TV with an address). */
+- (BOOL)haveTv { return [self onCast] || [NSUserDefaults.standardUserDefaults stringForKey:kHost] != nil; }
+
+- (TCCastDevice *)savedCast {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    TCCastDevice *c = [TCCastDevice new];
+    c.ident = [d stringForKey:kCastId]; c.name = [d stringForKey:kCastName] ?: @"Chromecast";
+    c.model = [d stringForKey:kCastModel] ?: @""; c.ip = [d stringForKey:kCastIp] ?: @"";
+    c.port = (int)[d integerForKey:kCastPort] ?: 8009;
+    return c;
+}
+
+- (void)saveCast:(TCCastDevice *)c {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setObject:c.ident forKey:kCastId]; [d setObject:c.name forKey:kCastName]; [d setObject:c.model ?: @"" forKey:kCastModel];
+    [d setObject:c.ip forKey:kCastIp]; [d setInteger:c.port forKey:kCastPort];
+}
+
+/** "Choose the TV": the Chromecasts on this Wi-Fi and Tab Cast TV. */
+- (NSMenu *)tvChoiceMenu {
+    NSMenu *sub = [NSMenu new];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL cast = [self onCast];
+    NSString *chosenId = cast ? [d stringForKey:kCastId] : nil;
+    BOOL listedChosen = NO;
+    for (TCCastDevice *c in _finder.devices) {
+        NSMenuItem *i = [self add:sub title:[NSString stringWithFormat:@"%@ · %@", c.name, c.model.length ? c.model : @"Chromecast"] action:@selector(chooseCast:)];
+        i.representedObject = c;
+        if ([c.ident isEqualToString:chosenId]) { i.state = NSControlStateValueOn; listedChosen = YES; }
+    }
+    if (chosenId && !listedChosen) {
+        TCCastDevice *c = [self savedCast];
+        NSMenuItem *i = [self add:sub title:[NSString stringWithFormat:@"%@ (not seen on this Wi-Fi now)", c.name] action:@selector(chooseCast:)];
+        i.representedObject = c;
+        i.state = NSControlStateValueOn;
+    }
+    if (_finder.searching) [self note:sub text:@"Looking for Chromecasts…"];
+    else if (!_finder.devices.count) [self note:sub text:@"No Chromecast found on this Wi-Fi"];
+    [sub addItem:NSMenuItem.separatorItem];
+    NSString *host = [d stringForKey:kHost];
+    if (host) {
+        NSMenuItem *t = [self add:sub title:[NSString stringWithFormat:@"%@ (%@)", [d stringForKey:kTvName] ?: @"Tab Cast TV", host] action:@selector(chooseTabCastTv:)];
+        t.state = cast ? NSControlStateValueOff : NSControlStateValueOn;
+    }
+    [self add:sub title:host ? @"Change the Tab Cast TV's Address…" : @"Add a Tab Cast TV by Address…" action:@selector(chooseTv:)];
+    return sub;
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)m {
     [m removeAllItems];
+    [_finder refreshIfOlderThan:20]; // for the next time the menu opens
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSString *host = [d stringForKey:kHost];
-    [self note:m text:host ? [NSString stringWithFormat:@"TV: %@ (%@)", [d stringForKey:kTvName] ?: @"Tab Cast TV", host] : @"No TV yet"];
-    if (!host) {
-        [self add:m title:@"Add the TV…" action:@selector(chooseTv:)];
+    BOOL cast = [self onCast];
+    if (cast) [self note:m text:[NSString stringWithFormat:@"TV: %@ (Chromecast)", [d stringForKey:kCastName]]];
+    else [self note:m text:host ? [NSString stringWithFormat:@"TV: %@ (%@)", [d stringForKey:kTvName] ?: @"Tab Cast TV", host] : @"No TV yet"];
+    NSMenuItem *choose = [self add:m title:@"Choose the TV" action:nil];
+    choose.submenu = [self tvChoiceMenu];
+    if (![self haveTv]) {
         [m addItem:NSMenuItem.separatorItem];
         [self add:m title:@"Check This Mac for Casting…" action:@selector(checkMac:)];
         [self add:m title:@"Quit Tab Cast" action:@selector(quit:)];
@@ -75,16 +152,39 @@ static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQu
     }
     [m addItem:NSMenuItem.separatorItem];
 
-    NSString *why = nil;
-    NSDictionary *tab = TCFrontTab(&why);
-    NSMenuItem *send = [self add:m title:@"Send This Tab to the TV" action:@selector(sendTab:)];
-    send.representedObject = tab;
-    send.enabled = tab != nil;
-    [self note:m text:tab ? [NSString stringWithFormat:@"   %@ — %@", tab[@"browser"], [self shorten:tab[@"title"] ?: tab[@"url"]]]
-                          : [NSString stringWithFormat:@"   %@", why]];
-    [m addItem:NSMenuItem.separatorItem];
+    if (!cast) {
+        NSString *why = nil;
+        NSDictionary *tab = TCFrontTab(&why);
+        NSMenuItem *send = [self add:m title:@"Send This Tab to the TV" action:@selector(sendTab:)];
+        send.representedObject = tab;
+        send.enabled = tab != nil;
+        [self note:m text:tab ? [NSString stringWithFormat:@"   %@ — %@", tab[@"browser"], [self shorten:tab[@"title"] ?: tab[@"url"]]]
+                              : [NSString stringWithFormat:@"   %@", why]];
+        [m addItem:NSMenuItem.separatorItem];
+    }
 
-    if (_engine.casting) {
+    if (_file) {
+        [self note:m text:[NSString stringWithFormat:@"%@ on %@", [self shorten:_file.title], [d stringForKey:kCastName]]];
+        [self note:m text:[@"   " stringByAppendingString:_file.statusLine]];
+        [self add:m title:_file.paused ? @"Play" : @"Pause" action:@selector(filePlayPause:)];
+        [self add:m title:@"Back 10 Seconds" action:@selector(fileBack:)];
+        [self add:m title:@"Forward 30 Seconds" action:@selector(fileForward:)];
+        [self add:m title:@"Go To…" action:@selector(fileGoTo:)];
+        NSMenuItem *subs = [self add:m title:@"Subtitles" action:nil];
+        subs.submenu = [NSMenu new];
+        NSMenuItem *off = [self add:subs.submenu title:@"None" action:@selector(fileSubtitles:)];
+        off.state = _file.subtitleFile ? NSControlStateValueOff : NSControlStateValueOn;
+        NSMutableArray *choices = [_file.subtitleChoices mutableCopy];
+        if (_file.subtitleFile && ![choices containsObject:_file.subtitleFile]) [choices addObject:_file.subtitleFile];
+        for (NSURL *u in choices) {
+            NSMenuItem *x = [self add:subs.submenu title:u.lastPathComponent action:@selector(fileSubtitles:)];
+            x.representedObject = u;
+            x.state = [u isEqual:_file.subtitleFile] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        [subs.submenu addItem:NSMenuItem.separatorItem];
+        [self add:subs.submenu title:@"Choose a Subtitle File…" action:@selector(fileChooseSubtitles:)];
+        [self add:m title:@"Stop Playing" action:@selector(stopCast:)];
+    } else if (_engine.casting) {
         [self note:m text:_status ?: [NSString stringWithFormat:@"Casting %@", _engine.what]];
         if (_engine.tvDisplay) {
             NSMenuItem *mv = [self add:m title:@"Move a Window to the TV" action:nil];
@@ -97,6 +197,7 @@ static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQu
         win.submenu = [self windowMenu:@selector(castWindow:) excludingDisplay:0];
         [self add:m title:@"Cast the Whole Screen" action:@selector(castScreen:)];
         [self add:m title:@"Use the TV as a Second Screen" action:@selector(castSecond:)];
+        if (cast) [self add:m title:@"Cast a File…" action:@selector(castFile:)];
     }
     [m addItem:NSMenuItem.separatorItem];
 
@@ -106,20 +207,22 @@ static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQu
     screen.state = [d boolForKey:kScreenOn] ? NSControlStateValueOn : NSControlStateValueOff;
     NSMenuItem *q = [self add:m title:@"Quality" action:nil];
     q.submenu = [NSMenu new];
-    NSArray *names = @[ @"Film (1080p, 60 fps)", @"Smooth (1080p, 30 fps)", @"Light (720p, 30 fps)" ];
+    NSArray *names = cast ? @[ @"Film (1080p, 30 fps, 0.4 s behind)", @"Smooth (1080p, 30 fps, 0.2 s behind)", @"Light (720p, 30 fps, 0.1 s behind)" ]
+                          : @[ @"Film (1080p, 60 fps)", @"Smooth (1080p, 30 fps)", @"Light (720p, 30 fps)" ];
     for (NSInteger i = 0; i < 3; i++) {
         NSMenuItem *x = [self add:q.submenu title:names[(NSUInteger)i] action:@selector(setQuality:)];
         x.tag = i;
         x.state = [d integerForKey:kQuality] == i ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    NSMenuItem *tv = [self add:m title:@"TV" action:nil];
-    tv.submenu = [NSMenu new];
-    [self add:tv.submenu title:@"Change the TV's Address…" action:@selector(chooseTv:)];
-    [self add:tv.submenu title:@"Pair Again" action:@selector(forgetPairing:)];
-    [self add:tv.submenu title:@"Save the TV's Log to Downloads" action:@selector(tvReport:)];
+    if (!cast) {
+        NSMenuItem *tv = [self add:m title:@"Tab Cast TV" action:nil];
+        tv.submenu = [NSMenu new];
+        [self add:tv.submenu title:@"Pair Again" action:@selector(forgetPairing:)];
+        [self add:tv.submenu title:@"Save the TV's Log to Downloads" action:@selector(tvReport:)];
+    }
     [m addItem:NSMenuItem.separatorItem];
     NSMenuItem *check = [self add:m title:@"Check This Mac for Casting…" action:@selector(checkMac:)];
-    check.enabled = !_engine.casting; // the test uses the video encoder
+    check.enabled = !_engine.casting && !_file; // the test uses the video encoder
     [self add:m title:@"Quit Tab Cast" action:@selector(quit:)];
 }
 
@@ -238,17 +341,80 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (!self->_engine.casting) [self closeLink]; });
 }
 
+/** A session with the chosen Chromecast, or nil after telling the user why. Finds it again when its address changed. */
+- (TCCastLink *)connectCast {
+    if (_cast) return _cast;
+    TCCastDevice *c = [self savedCast];
+    NSString *err = nil;
+    TCCastLink *l = c.ip.length ? [TCCastLink open:c error:&err] : nil;
+    if (!l) {
+        TCCastDevice *found = [_finder find:c.ident seconds:3];
+        if (found) { [self saveCast:found]; l = [TCCastLink open:found error:&err]; }
+        else err = [NSString stringWithFormat:@"%@ isn't on this Wi-Fi now. Is it plugged in, and is this Mac on the same Wi-Fi?", c.name];
+    }
+    if (!l) { [self alert:@"Can't reach the Chromecast" text:err]; return nil; }
+    __weak TCApp *weak = self;
+    l.onLost = ^(NSString *why) { [weak castLost:why]; };
+    l.onMedia = ^(TCMediaNow now) { [weak mediaChanged:now]; };
+    _cast = l;
+    return l;
+}
+
+/** The Default Media Receiver's state changed: the film ended, or it couldn't play it. */
+- (void)mediaChanged:(TCMediaNow)now {
+    if (!_file || strcmp(now.state, "IDLE")) return;
+    NSString *title = _file.title;
+    // FINISHED long before the end: the Chromecast gave up fetching the film (macOS's firewall question unanswered, or
+    // the Mac unreachable from the TV's network).
+    BOOL early = now.duration <= 0 || now.position < now.duration - 10;
+    if (!strcmp(now.idle, "FINISHED") && early)
+        [self fileEnded:nil alert:[NSString stringWithFormat:@"The Chromecast stopped \"%@\" at %@: it couldn't fetch the film from this Mac. "
+                                                              @"If macOS asked whether Tab Cast may accept incoming connections, allow it, then try again.",
+                                                              title, TCClock(now.position)]];
+    else if (!strcmp(now.idle, "FINISHED")) [self fileEnded:[NSString stringWithFormat:@"Finished: %@", [self shorten:title]] alert:nil];
+    else if (!strcmp(now.idle, "ERROR"))
+        [self fileEnded:nil alert:[NSString stringWithFormat:@"The Chromecast couldn't play \"%@\". It plays MP4 files with H.264 "
+                                                              @"video and AAC or MP3 sound, and WebM with VP8.", title]];
+    else if (!strcmp(now.idle, "CANCELLED")) [self fileEnded:@"Stopped on the TV" alert:nil];
+}
+
+- (void)fileEnded:(NSString *)status alert:(NSString *)text {
+    [_file stop];
+    _file = nil;
+    [self castEnded:status];
+    if (text) [self alert:@"Can't play the file" text:text];
+}
+
+- (void)closeCast { if (_cast) { [_cast close]; _cast = nil; } }
+
+/** The Chromecast session ended by itself (another device took it over, or it went away). */
+- (void)castLost:(NSString *)why {
+    if (_engine.casting) [_engine stop];
+    if (_file) { [_file abandon]; _file = nil; }
+    [self castEnded:why];
+}
+
 - (void)startCast:(TCMode)mode window:(SCWindow *)w {
-    TcLink *l = [self connect];
-    if (!l) return;
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSString *err = nil;
-    const char *codecs = tc_hello(l, "codecs");
-    if (![_engine startOn:l tvCodecs:codecs ? @(codecs) : @"" mode:mode window:w quality:(TCQuality)[d integerForKey:kQuality]
-                  muteMac:[d boolForKey:kMute] error:&err]) {
-        [self closeLink];
-        [self alert:@"Can't cast" text:err];
-        return;
+    if ([self onCast]) {
+        TCCastLink *c = [self connectCast];
+        if (!c) return;
+        if (![_engine startOnCast:c mode:mode window:w quality:(TCQuality)[d integerForKey:kQuality] muteMac:[d boolForKey:kMute] error:&err]) {
+            [self closeCast];
+            [self alert:@"Can't cast" text:err];
+            return;
+        }
+    } else {
+        TcLink *l = [self connect];
+        if (!l) return;
+        const char *codecs = tc_hello(l, "codecs");
+        if (![_engine startOn:l tvCodecs:codecs ? @(codecs) : @"" mode:mode window:w quality:(TCQuality)[d integerForKey:kQuality]
+                      muteMac:[d boolForKey:kMute] error:&err]) {
+            [self closeLink];
+            [self alert:@"Can't cast" text:err];
+            return;
+        }
     }
     _status = nil;
     TCStayAwake(YES, [d boolForKey:kScreenOn]);
@@ -262,6 +428,60 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 - (void)castScreen:(id)s { (void)s; [self startCast:TCModeScreen window:nil]; }
 - (void)castSecond:(id)s { (void)s; [self startCast:TCModeSecondScreen window:nil]; }
 
+- (void)castFile:(id)s {
+    (void)s;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.message = @"Choose a film or a song to play on the Chromecast. Subtitle files next to it (same name) come along.";
+    p.prompt = @"Play on the TV";
+    p.allowedContentTypes = @[ UTTypeMovie, UTTypeAudio ];
+    if ([p runModal] != NSModalResponseOK || !p.URL) return;
+    [self playFile:p.URL];
+}
+
+- (void)playFile:(NSURL *)url {
+    if (_engine.casting || _file) [self stopCast:nil];
+    TCCastLink *c = [self connectCast];
+    if (!c) return;
+    NSString *err = nil;
+    NSURL *subs = TCSubtitlesNextTo(url).firstObject;
+    TCFileCast *f = [TCFileCast play:url on:c subtitles:subs error:&err];
+    if (!f) { [self closeCast]; [self alert:@"Can't play the file" text:err]; return; }
+    _file = f;
+    _status = nil;
+    TCStayAwake(YES, NO); // the Mac serves the film: it must not sleep, its screen may
+    [self setIcon:YES];
+}
+
+- (void)filePlayPause:(id)s { (void)s; [_file playPause]; }
+- (void)fileBack:(id)s { (void)s; [_file skip:-10]; }
+- (void)fileForward:(id)s { (void)s; [_file skip:30]; }
+
+- (void)fileGoTo:(id)s {
+    (void)s;
+    NSString *t = [self ask:@"Go to" text:[NSString stringWithFormat:@"A time in the film (it is %@ long), like 1:05:30 or 42:10.", TCClock(_file.duration)] value:@""];
+    if (!t.length || !_file) return;
+    double sec = 0;
+    for (NSString *part in [t componentsSeparatedByString:@":"]) sec = sec * 60 + part.doubleValue;
+    [_file seekTo:sec];
+}
+
+- (void)fileSubtitles:(NSMenuItem *)i {
+    NSString *err = nil;
+    if (_file && ![_file useSubtitles:i.representedObject error:&err]) [self alert:@"Can't use the subtitles" text:err];
+}
+
+- (void)fileChooseSubtitles:(id)s {
+    (void)s;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.message = @"Choose a subtitle file (SubRip, WebVTT, SSA/ASS, MicroDVD, SubViewer, SAMI, MPL2 or TTML).";
+    p.directoryURL = _file.file.URLByDeletingLastPathComponent;
+    if ([p runModal] != NSModalResponseOK || !p.URL || !_file) return;
+    NSString *err = nil;
+    if (![_file useSubtitles:p.URL error:&err]) [self alert:@"Can't use the subtitles" text:err];
+}
+
 - (void)moveWindow:(NSMenuItem *)i {
     SCWindow *w = i.representedObject;
     NSString *why = nil;
@@ -270,8 +490,10 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 
 - (void)stopCast:(id)s {
     (void)s;
+    if (_file) { [_file stop]; _file = nil; }
     [_engine stop];
     [self closeLink];
+    [self closeCast];
     TCStayAwake(NO, NO);
     [self setIcon:NO];
     _status = nil;
@@ -279,6 +501,7 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 
 - (void)castEnded:(NSString *)why {
     [self closeLink];
+    [self closeCast];
     TCStayAwake(NO, NO);
     [self setIcon:NO];
     _status = why;
@@ -301,6 +524,23 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     [self closeLink];
     [d setObject:host forKey:kHost];
     [d removeObjectForKey:kTvName];
+    [d setObject:@"tv" forKey:kTarget];
+}
+
+- (void)chooseTabCastTv:(id)s {
+    (void)s;
+    if ([self onCast] && (_engine.casting || _file)) [self stopCast:nil];
+    [NSUserDefaults.standardUserDefaults setObject:@"tv" forKey:kTarget];
+}
+
+- (void)chooseCast:(NSMenuItem *)i {
+    TCCastDevice *c = i.representedObject;
+    if (!c) return;
+    BOOL same = [self onCast] && [c.ident isEqualToString:[NSUserDefaults.standardUserDefaults stringForKey:kCastId]];
+    if (!same && (_engine.casting || _file)) [self stopCast:nil];
+    if (!same) [self closeCast];
+    [self saveCast:c];
+    [NSUserDefaults.standardUserDefaults setObject:@"cast" forKey:kTarget];
 }
 
 - (void)forgetPairing:(id)s {
@@ -347,7 +587,7 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 
 - (void)quit:(id)s { (void)s; [self stopCast:nil]; [NSApp terminate:nil]; }
 
-- (void)applicationWillTerminate:(NSNotification *)n { (void)n; [_engine stop]; [self closeLink]; TCStayAwake(NO, NO); }
+- (void)applicationWillTerminate:(NSNotification *)n { (void)n; if (_file) { [_file stop]; _file = nil; } [_engine stop]; [self closeLink]; [self closeCast]; TCStayAwake(NO, NO); }
 
 @end
 
