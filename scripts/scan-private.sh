@@ -62,5 +62,5 @@ if [ -n "$HITS$NAMES" ]; then
   [ -n "$NAMES" ] && echo "$NAMES" >&2
   exit 1
 fi
-echo "No private patterns in $(echo "$FILES" | wc -l) files."
+echo "No private patterns in $(echo "$FILES" | wc -l | tr -d ' ') files."
 [ -n "$EXTRA" ] || echo "(only the built-in patterns: set PRIVATE_PATTERNS or private/patterns.txt for the rest)"

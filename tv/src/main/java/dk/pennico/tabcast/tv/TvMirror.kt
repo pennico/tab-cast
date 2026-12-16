@@ -73,11 +73,14 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
 
     fun video(data: ByteArray, key: Boolean, ptsUs: Long) {
         if (!running) return
-        video.offer(Frame(data, key, ptsUs))
+        val f = Frame(data, key, ptsUs)
+        video.offer(f)
         // Never more than ~0.3 s behind: drop down to the newest key frame or just start again from one.
         if (video.size > 10) {
             video.clear(); dropped++
-            onNeedKey()
+            // The frames that follow build on dropped ones: the decoder waits for a key frame, and asks again if none comes.
+            video.offer(GAP)
+            if (key) video.offer(f) else onNeedKey()
         }
     }
 
@@ -139,6 +142,7 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
                 // 0.6.1: still waiting for a key frame: ask again now and then, also when nothing comes (a still screen
                 // sends nothing new, and the first answer may have been lost on the way).
                 if (f == null && waitKey) askKeyAgain()
+                if (f === GAP) { waitKey = true; lastKeyAsk = SystemClock.elapsedRealtime(); continue }
                 if (f != null) {
                     if (waitKey && !f.key) {
                         // 0.6.1: ask again now and then: the first request (or the key frame) may have been lost.
@@ -254,6 +258,9 @@ class TvMirror(private val onNeedKey: () -> Unit, private val log: (String) -> U
     @androidx.annotation.VisibleForTesting @Volatile var decoderFailsForTests: (() -> Boolean)? = null
 
     companion object {
+        /** In the picture queue where frames were dropped because it ran over ([video]). */
+        private val GAP = Frame(ByteArray(0), false, 0)
+
         /** 0.6.1: at most this often, a new key-frame request while frames are dropped waiting for one. */
         const val KEY_ASK_AGAIN_MS = 1000L
 

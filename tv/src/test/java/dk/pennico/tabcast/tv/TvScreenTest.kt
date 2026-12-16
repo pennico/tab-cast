@@ -156,6 +156,25 @@ class TvScreenTest {
         tv.p.close(); tv.c.destroy()
     }
 
+    /**
+     * The reason of an earlier stop goes when a mirrored screen starts: the tablet takes the line it already had for an
+     * old one, so the same reason a second time wouldn't be shown there.
+     */
+    @Test fun mirroringStartsWithoutAnOldError() {
+        val tv = pairedTv()
+        tv.c.pause().stop()
+        fun mirror() = tv.p.sendKv(Wire.VIDEO_CONFIG, "codec" to "vp8", "w" to 960, "h" to 720)
+        fun error() = tv.status.lastOrNull()?.get(Wire.Status.ERROR).orEmpty()
+        mirror()
+        assertTrue("not in front: the reason", pump { tv.a.mode == "idle" && "isn't open on the TV" in error() })
+        tv.status.clear()
+        mirror()
+        assertTrue("mirroring again", pump { tv.status.any { it[Wire.Status.MODE] == "mirror" } })
+        assertEquals("", tv.status.first { it[Wire.Status.MODE] == "mirror" }[Wire.Status.ERROR].orEmpty())
+        assertTrue("and the reason again", pump { tv.a.mode == "idle" && "isn't open on the TV" in error() })
+        tv.p.close(); tv.c.destroy()
+    }
+
     /** Coming to the front in time: the page stays. */
     @Test fun aCastWhileHiddenPlaysOnceInFront() {
         val tv = pairedTv()

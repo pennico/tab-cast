@@ -304,7 +304,7 @@ class LinkServer(private val port: Int = Wire.PORT, private val name: String = "
 
     private fun acceptLoop(s: ServerSocket) {
         while (!s.isClosed) {
-            val c = try { s.accept() } catch (e: Throwable) { break }
+            val c = s.acceptNext(log = { log("link: $it") }) ?: break
             val from = c.inetAddress
             var counted = false
             try {

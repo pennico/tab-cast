@@ -73,8 +73,8 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
     @Volatile var frames = 0L; private set
     @Volatile var bytes = 0L; private set
     /** The timestamp the next picture gets (see the class note); a new encoder after a loss starts here. */
-    @Volatile var nextPtsUs = startPtsUs; private set
-    private val frameUs = 1_000_000L / fps
+    val nextPtsUs: Long get() = clock.nextUs
+    private val clock = PtsClock(startPtsUs, fps)
     /** When the last picture was queued and the gap before it (µs), for the loss log line. */
     private var lastInputUs = -1L
     private var lastGapUs = 0L
@@ -176,12 +176,11 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
      */
     fun offer(rgba: ByteBuffer, rowStride: Int, pw: Int, ph: Int, x: Int, y: Int, nowUs: Long): LatestPicture.Offer {
         if (lost) return LatestPicture.Offer.BUSY
-        val ptsUs = nextPtsUs
         val idx = free.removeFirstOrNull() ?: return LatestPicture.Offer.BUSY
         val ySize = stride * slice
         val size = ySize * 3 / 2
         try {
-            val buf = codec.getInputBuffer(idx) ?: run { codec.queueInputBuffer(idx, 0, 0, ptsUs, 0); return LatestPicture.Offer.BUSY }
+            val buf = codec.getInputBuffer(idx) ?: run { codec.queueInputBuffer(idx, 0, 0, clock.take(), 0); return LatestPicture.Offer.BUSY }
             if (buf.capacity() < size) { lose("its input buffer holds ${buf.capacity()} B, a picture needs $size"); return LatestPicture.Offer.BUSY }
             val st = staging
             val u = st.at(ySize)
@@ -191,14 +190,13 @@ class MirrorEncoder(val w: Int, val h: Int, private val bitrate: Int, val fps: I
             if (pw != w || ph != h) Yuv.fillBlack(st.at(0), stride, u, v, uvStride, ups, 0, 0, w, h)
             val ns = Yuv.convert(rgba, rowStride, pw, ph, st.at(0), stride, u, v, uvStride, ups, x, y)
             if (ns < 0) {
-                codec.queueInputBuffer(idx, 0, 0, ptsUs, 0)
+                codec.queueInputBuffer(idx, 0, 0, clock.take(), 0)
                 if (badPictures++ % 300 == 0) AppLog.i("mirror: convert failed ($ns) ${pw}x$ph into ${w}x$h (${badPictures}x)")
                 return LatestPicture.Offer.BAD
             }
             buf.clear()
             buf.put(st.duplicate().apply { clear(); limit(size) })
-            codec.queueInputBuffer(idx, 0, size, ptsUs, 0)
-            nextPtsUs = ptsUs + frameUs
+            codec.queueInputBuffer(idx, 0, size, clock.take(), 0)
             lastGapUs = if (lastInputUs < 0) 0 else nowUs - lastInputUs
             lastInputUs = nowUs
             return LatestPicture.Offer.QUEUED

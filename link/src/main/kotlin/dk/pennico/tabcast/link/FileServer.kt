@@ -108,7 +108,7 @@ class FileServer(private val log: (String) -> Unit = {}) {
 
     private fun acceptLoop(ss: ServerSocket) {
         while (!ss.isClosed) {
-            val s = try { ss.accept() } catch (e: IOException) { break }
+            val s = ss.acceptNext(log = { log("file server: $it") }) ?: break
             val from = s.inetAddress
             var stranger = false
             try {

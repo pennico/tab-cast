@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dk.pennico.tabcast.core
 
+import dk.pennico.tabcast.core.adblock.Domains
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -12,10 +13,8 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -125,7 +124,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         /**
          * Whether [url]'s host belongs to the same site as the stream or the page: the same host (any scheme or port),
          * or a subdomain of the stream's or the page's host with a leading "www." removed (www.site.example ->
-         * cdn.site.example). Never a subdomain of a single label or of an IP address.
+         * cdn.site.example). Never a subdomain of a single label, of an IP address or of a name under which anyone can
+         * have a site ([Domains.isSharedSuffix]: co.uk, github.io).
          */
         internal fun sameSite(url: String): Boolean {
             val h = Urls.host(url)
@@ -133,7 +133,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
             return listOfNotNull(castHost, pageHost).any { base ->
                 if (h == base) return@any true
                 val b = base.removePrefix("www.")
-                '.' in b && !b.startsWith("[") && !b.all { it.isDigit() || it == '.' } && Urls.hostMatches(h, b)
+                '.' in b && !b.startsWith("[") && !b.all { it.isDigit() || it == '.' } &&
+                    !Domains.isSharedSuffix(b) && Urls.hostMatches(h, b)
             }
         }
 
@@ -177,6 +178,9 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     internal var headDeadlineMs: Long = 10_000
     /** A connection without a request (a new one, or kept alive after one) is closed after this long. */
     internal var idleWaitMs: Int = 5_000
+    /** What counts as a local address, and how the listening socket is made (replaceable in tests). */
+    internal var isLocal: (InetAddress) -> Boolean = { isLocalAddress(it) }
+    internal var newServerSocket: (Int) -> ServerSocket = { ServerSocket(it) }
     @Volatile private var server: ServerSocket? = null
     val bytesServed = AtomicLong()
     val requests = AtomicLong()
@@ -189,7 +193,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     @Synchronized
     fun start(preferredPort: Int = 0): Int {
         server?.let { if (!it.isClosed) return it.localPort }
-        val ss = try { ServerSocket(preferredPort) } catch (e: IOException) { ServerSocket(0) }
+        val ss = try { newServerSocket(preferredPort) } catch (e: IOException) { newServerSocket(0) }
         server = ss
         Thread({ acceptLoop(ss) }, "relay-accept").apply { isDaemon = true }.start()
         log("relay listening on ${ss.localPort}")
@@ -227,7 +231,14 @@ class RelayServer(private val log: (String) -> Unit = {}) {
 
     private fun acceptLoop(ss: ServerSocket) {
         while (!ss.isClosed) {
-            val s = try { ss.accept() } catch (e: IOException) { break }
+            val s = try { ss.accept() } catch (e: Throwable) {
+                if (ss.isClosed) break
+                // Too many open files, a connection gone before it was taken: it passes, the relay stays.
+                val why = "can't take a connection now: ${e.javaClass.simpleName}: ${e.message}"
+                if (lastError != why) { lastError = why; log("relay: $why") }
+                try { Thread.sleep(ACCEPT_PAUSE_MS) } catch (_: InterruptedException) { break }
+                continue
+            }
             val from = s.inetAddress
             val group = if (from in known) null else deviceGroup(from)
             if (group != null) {
@@ -239,8 +250,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
                     continue
                 }
             }
-            try { pool.execute { try { handle(s, from) } finally { release(group) } } } catch (e: RejectedExecutionException) {
-                // All connection threads are busy: refuse this one instead of starting more.
+            try { pool.execute { try { handle(s, from) } finally { release(group) } } } catch (e: Throwable) {
+                // All connection threads are busy, or none can be started: refuse this one, keep listening.
                 release(group)
                 busy(s)
             }
@@ -278,8 +289,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
                 val keep = try { serve(req, out, from) } catch (e: IOException) {
                     lastError = "${e.javaClass.simpleName}: ${e.message}"
                     false
-                } catch (e: RuntimeException) {
-                    // A bug or an odd answer upstream ends this connection, never the app.
+                } catch (e: Throwable) {
+                    // A bug, an odd answer upstream or too little memory for one ends this connection, never the app.
                     lastError = "${e.javaClass.simpleName}: ${e.message}"
                     log("relay: $lastError")
                     false
@@ -287,8 +298,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
                 out.flush()
                 if (!keep || req.headers["connection"].equals("close", true)) break
             }
-        } catch (_: SocketTimeoutException) {
-        } catch (_: IOException) {
+        } catch (_: Throwable) {
+            // Mostly the TV closing its connection; whatever it is, it stays in this thread.
         } finally {
             try { sock.close() } catch (_: IOException) {}
         }
@@ -360,12 +371,13 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         var first = true
         val f = Http.open(upstream, s.upstreamHeaders, { u -> s.cookieFor(u) }, method, range, beforeHop = { u ->
             if (!plainAuthority(u)) throw Refused("${Urls.host(u)} (the address's host part isn't plain)")
-            checkAddress(s, u)
+            val addresses = checkAddress(s, u)
             if (!first) {
                 if (own && s.sameSite(u)) s.allow(u, cookies = true)
                 own = own && s.cookiesGo(u)
             }
             first = false
+            addresses
         }, credentialsGo = { u -> s.cookiesGo(u) })
         return Fetch(f, own)
     }
@@ -373,13 +385,18 @@ class RelayServer(private val log: (String) -> Unit = {}) {
     /**
      * Refuses [url] when its host resolves to a local-network address and the cast itself is not on one. Only a
      * successful lookup of the cast's host is remembered: a failed one fails this request (502) and is tried again.
+     * Returns the addresses that passed, for a plain http connection to use: a name that gives a public address here and
+     * a local one a moment later (DNS rebinding) leads nowhere then. Null: no check was needed, or [url] has an address
+     * instead of a name.
      */
-    private fun checkAddress(s: Session, url: String) {
-        val castLocal = s.castIsLocal ?: (s.castHost?.let { h -> resolve(bare(h)).any { isLocalAddress(it) } } ?: false)
+    private fun checkAddress(s: Session, url: String): List<InetAddress>? {
+        val castLocal = s.castIsLocal ?: (s.castHost?.let { h -> resolve(bare(h)).any { isLocal(it) } } ?: false)
             .also { s.castIsLocal = it }
-        if (castLocal) return
+        if (castLocal) return null
         val host = Urls.host(url)
-        if (resolve(bare(host)).any { isLocalAddress(it) }) throw Refused("$host is on the local network")
+        val found = resolve(bare(host))
+        if (found.any { isLocal(it) }) throw Refused("$host is on the local network")
+        return found.takeUnless { ':' in host || host.all { c -> c.isDigit() || c == '.' } }
     }
 
     /** The session for [sid] if it is open and not idle too long; counts the request. */
@@ -542,6 +559,8 @@ class RelayServer(private val log: (String) -> Unit = {}) {
             }
             return (0 until 8 step 2).joinToString(":") { Integer.toHexString(((b[it].toInt() and 0xff) shl 8) or (b[it + 1].toInt() and 0xff)) } + "::/64"
         }
+        /** The pause after an error of accept(), so it can't spin. */
+        private const val ACCEPT_PAUSE_MS = 200L
         private const val MAX_HEADERS = 100
         private const val MAX_HEAD = 32 shl 10
         private val BUSY = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -684,6 +703,7 @@ class RelayServer(private val log: (String) -> Unit = {}) {
         /**
          * Whether [a] is on the local network or the device itself: loopback, link-local, private (RFC 1918, IPv6
          * unique-local and site-local), carrier-grade NAT (100.64/10), unspecified, multicast or reserved.
+         * An IPv6 address that stands for an IPv4 one (NAT64, 6to4, IPv4-compatible) is as local as that one.
          */
         fun isLocalAddress(a: InetAddress): Boolean {
             if (a.isLoopbackAddress || a.isLinkLocalAddress || a.isSiteLocalAddress || a.isAnyLocalAddress || a.isMulticastAddress) return true
@@ -694,8 +714,24 @@ class RelayServer(private val log: (String) -> Unit = {}) {
                     val y = b[1].toInt() and 0xff
                     x == 0 || x >= 240 || (x == 100 && y in 64..127)
                 }
-                is Inet6Address -> (x and 0xfe) == 0xfc
+                is Inet6Address -> (x and 0xfe) == 0xfc || embeddedV4(b)?.let { isLocalAddress(InetAddress.getByAddress(it)) } == true
                 else -> false
+            }
+        }
+
+        /**
+         * The IPv4 address inside the IPv6 address [b]: NAT64 (64:ff9b::/96, and 64:ff9b:1::/48 with it in the last four
+         * bytes), 6to4 (2002::/16) or IPv4-compatible (::/96); null for any other. A NAT64 prefix of the network's own can't
+         * be told from other addresses.
+         */
+        private fun embeddedV4(b: ByteArray): ByteArray? {
+            fun starts(vararg p: Int) = p.indices.all { (b[it].toInt() and 0xff) == p[it] }
+            fun zero(from: Int, to: Int) = (from until to).all { b[it].toInt() == 0 }
+            return when {
+                starts(0x20, 0x02) -> b.copyOfRange(2, 6)
+                starts(0, 0x64, 0xff, 0x9b) && (zero(4, 12) || starts(0, 0x64, 0xff, 0x9b, 0, 1)) -> b.copyOfRange(12, 16)
+                zero(0, 12) -> b.copyOfRange(12, 16)
+                else -> null
             }
         }
 

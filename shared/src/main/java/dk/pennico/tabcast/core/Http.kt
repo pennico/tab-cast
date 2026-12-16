@@ -5,6 +5,10 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.URI
 import java.net.URL
 
 /** Plain HttpURLConnection helpers shared by the relay and the prober (manual redirects, so https->http works too). */
@@ -18,7 +22,9 @@ object Http {
 
     /**
      * Opens [url0], following up to 8 redirects by hand. [beforeHop] is called with each URL (the first one and every
-     * redirect target) before anything is sent to it; it may throw to stop the fetch there. A redirect to anything but
+     * redirect target) before anything is sent to it; it may throw to stop the fetch there, or return the addresses the
+     * connection may go to (the ones it checked), so that a second lookup of the name can't give another one. Only for
+     * plain http: over https the certificate is checked against the name, whatever address it has. A redirect to anything but
      * http or https (ftp:, file:, jar:) ends the fetch with an IOException.
      *
      * Credential headers of the page ([isCredential]: Authorization, X-…-Token and the like) go only to the hops
@@ -33,7 +39,7 @@ object Http {
         range: String? = null,
         connectTimeout: Int = 15_000,
         readTimeout: Int = 30_000,
-        beforeHop: ((String) -> Unit)? = null,
+        beforeHop: ((String) -> List<InetAddress>?)? = null,
         credentialsGo: ((String) -> Boolean)? = null,
     ): Fetched {
         var url = url0
@@ -41,26 +47,27 @@ object Http {
         val staticCookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
         for (hop in 0 until 8) {
             if (!Urls.isHttp(url)) throw IOException("not a web address: ${Urls.scheme(url).ifEmpty { "relative" }}")
-            beforeHop?.invoke(url)
-            val conn = URL(url).openConnection() as? HttpURLConnection ?: throw IOException("not a web address")
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = connectTimeout
-            conn.readTimeout = readTimeout
-            conn.requestMethod = method
-            conn.useCaches = false
+            val addresses = beforeHop?.invoke(url)
             val creds = credentialsGo?.invoke(url) ?: (origin0 != null && origin(url) == origin0)
-            for ((k, v) in headers) {
-                val lk = k.lowercase()
-                if (lk in skip || lk.startsWith("sec-fetch-") || lk.startsWith("proxy-") || lk.startsWith("if-") || lk.startsWith(":")) continue
-                if (!creds && isCredential(lk)) continue
-                conn.setRequestProperty(k, v)
-            }
             val cookie = cookies(url)?.takeIf { it.isNotBlank() } ?: staticCookie
-            if (cookie != null) conn.setRequestProperty("Cookie", cookie)
-            if (range != null) conn.setRequestProperty("Range", range)
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            // The JDK's default Accept ("text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2") reads as a bot.
-            if (headers.keys.none { it.equals("Accept", true) }) conn.setRequestProperty("Accept", "*/*")
+            val conn = connection(url, addresses) { conn ->
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = connectTimeout
+                conn.readTimeout = readTimeout
+                conn.requestMethod = method
+                conn.useCaches = false
+                for ((k, v) in headers) {
+                    val lk = k.lowercase()
+                    if (lk in skip || lk.startsWith("sec-fetch-") || lk.startsWith("proxy-") || lk.startsWith("if-") || lk.startsWith(":")) continue
+                    if (!creds && isCredential(lk)) continue
+                    conn.setRequestProperty(k, v)
+                }
+                if (cookie != null) conn.setRequestProperty("Cookie", cookie)
+                if (range != null) conn.setRequestProperty("Range", range)
+                conn.setRequestProperty("Accept-Encoding", "identity")
+                // The JDK's default Accept ("text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2") reads as a bot.
+                if (headers.keys.none { it.equals("Accept", true) }) conn.setRequestProperty("Accept", "*/*")
+            }
             val code = conn.responseCode
             if (code in 300..399 && code != 304) {
                 val loc = conn.getHeaderField("Location")
@@ -73,6 +80,28 @@ object Http {
         }
         throw IOException("too many redirects")
     }
+
+    /**
+     * The connection for [url], set up by [prepare]. With [addresses] (plain http only) it goes to the first of them
+     * that answers, under the address itself with the name in the Host header. Through a proxy the proxy looks the
+     * name up, so there the address can't be chosen.
+     */
+    private fun connection(url: String, addresses: List<InetAddress>?, prepare: (HttpURLConnection) -> Unit): HttpURLConnection {
+        val u = URL(url)
+        fun at(x: URL) = (x.openConnection() as? HttpURLConnection ?: throw IOException("not a web address")).also(prepare)
+        if (addresses.isNullOrEmpty() || !u.protocol.equals("http", true) || usesProxy(u)) return at(u)
+        var last: IOException? = null
+        for (a in addresses) {
+            val conn = at(URL(u.protocol, a.hostAddress, u.port, u.file))
+            conn.setRequestProperty("Host", if (u.port < 0 || u.port == u.defaultPort) u.host else "${u.host}:${u.port}")
+            try { conn.connect(); return conn } catch (e: IOException) { last = e; conn.disconnect() }
+        }
+        throw last!!
+    }
+
+    private fun usesProxy(u: URL): Boolean = try {
+        ProxySelector.getDefault()?.select(URI(u.protocol, null, u.host, u.port, "/", null, null)).orEmpty().any { it.type() != Proxy.Type.DIRECT }
+    } catch (e: Exception) { false }
 
     /** A header that proves who the user is: Authorization, or an X- header naming a token, key, session or secret. */
     fun isCredential(name: String): Boolean {

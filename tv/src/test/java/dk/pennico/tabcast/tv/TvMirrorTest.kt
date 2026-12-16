@@ -72,6 +72,36 @@ class TvMirrorTest {
         assertTrue("asked again with nothing coming: $before then ${asks.get()}", asks.get() - before >= 2)
     }
 
+    /**
+     * The decoder falls behind and the waiting pictures are dropped: what follows builds on dropped ones, so nothing is
+     * decoded until a key frame comes, and the TV asks for it again (the first ask may get lost).
+     */
+    @Test fun afterAnOverflowItWaitsForAKeyFrameAndAsksAgain() {
+        val decoded = CopyOnWriteArrayList<Byte>()
+        val hold = java.util.concurrent.CountDownLatch(1)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        decoder { i, o -> decoded += i.get(i.position()); entered.countDown(); hold.await(10, java.util.concurrent.TimeUnit.SECONDS); o.put(i) }
+        val asks = AtomicInteger()
+        val m = TvMirror(onNeedKey = { asks.incrementAndGet() }, log = {})
+        mirror = m
+        m.configureVideo(640, 360, "vp8")
+        m.setSurface(surface())
+        fun frame(mark: Int, key: Boolean) = m.video(ByteArray(100) { mark.toByte() }, key, 0)
+        frame(1, true)
+        assertTrue("the first picture is being decoded", entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        repeat(11) { frame(2, false) } // one too many: dropped
+        val before = asks.get()
+        hold.countDown()
+        var t = 0L
+        while (t < 2600) { frame(3, false); shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50)); Thread.sleep(15); t += 50 }
+        assertTrue("asked again: $before then ${asks.get()}", asks.get() - before >= 2)
+        assertEquals("nothing decoded without its key frame", listOf<Byte>(1), decoded.toList())
+        frame(4, true)
+        val end = System.currentTimeMillis() + 5000
+        while (4.toByte() !in decoded && System.currentTimeMillis() < end) Thread.sleep(10)
+        assertTrue("the key frame starts the picture again: $decoded", 4.toByte() in decoded)
+    }
+
     /** The decoder fails, and then it can't even be made again: that counts too, and mirroring stops. */
     @Test fun aDecoderThatCantBeMadeAgainStopsMirroring() {
         val logs = CopyOnWriteArrayList<String>()

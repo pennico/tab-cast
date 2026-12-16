@@ -18,6 +18,8 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true // Robolectric (WebCatcherThreadTest)
+        // The relay names the host itself when it connects to a checked address: Android allows that, the JDK only with this.
+        unitTests.all { it.systemProperty("sun.net.http.allowRestrictedHeaders", "true") }
     }
     lint { lintConfig = file("../app/lint.xml") }
 }

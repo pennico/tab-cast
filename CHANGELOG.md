@@ -23,6 +23,26 @@ Tab Cast for Mac only; the tablet and TV apps are unchanged. Tested on a Chromec
 7. **Check This Mac for Casting** also lists the Chromecasts it finds (whether each one answers) and whether
    ffmpeg and yt-dlp are installed.
 
+## 0.6.2 (unreleased, both apps): small repairs to mirroring, the relay and the TV's servers
+
+1. **Mirroring that shows nothing ends with a reason.** When the tablet's video encoder fails again and again without
+   ever making a picture, and each one takes several seconds to fail, mirroring now stops after five of them in a row
+   (over at least 30 s) instead of going on with a black TV. Quick losses are handled as before.
+2. Every buffer the encoder gets has its own timestamp, one frame time after the last, also an empty one after a
+   picture that couldn't be converted.
+3. **The TV no longer shows a smeared picture after it fell behind.** When it had to drop waiting pictures, it waits for
+   a complete one and asks for it again about once a second.
+4. The TV's reason for ending mirroring is shown on the tablet again when the same thing happens twice.
+5. **The relay** treats an IPv6 address that stands for a local IPv4 one (NAT64, 6to4, IPv4-compatible) as local. A
+   plain http stream from the internet is fetched from the address that was checked, so a name that changes its address
+   in between (DNS rebinding) doesn't lead into the local network; over https the certificate check already stops that.
+   A redirect between two sites under a shared name (`co.uk`, `github.io`) no longer counts as the same site, so no
+   cookies go along. An error of any kind in one request ends only that connection.
+6. **One failed connection no longer ends a server.** The web remote, the link, the film server and the relay stopped
+   listening until the app was restarted when Android couldn't hand them a connection once (too many open files). They
+   try again now.
+7. For maintainers: `scripts/scan-apk.sh` and `scripts/test-scan-private.sh` work on macOS.
+
 ## 0.6.1 (2026-12-10, both apps): safer on the Wi-Fi, steadier films and mirroring, Check for updates on the TV
 
 Tab Cast for Mac: unchanged (0.6.0). Tablet versionCode 20, Tab Cast TV versionCode 18.

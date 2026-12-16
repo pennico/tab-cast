@@ -533,6 +533,9 @@ class TvActivity : Activity() {
     private val mirrorCodecs: String by lazy { TvMirror.decodable() }
 
     private fun startMirror(w: Int, h: Int, codec: String = "vp8", fromMac: Boolean = false) {
+        // An earlier stop's reason is over: the tablet takes an error it already knew for an old one, so the same reason
+        // again would not be shown there.
+        lastError = null
         filmPlayer.close(save = true)
         leavePlayer(resume = false)
         exitCustomView()

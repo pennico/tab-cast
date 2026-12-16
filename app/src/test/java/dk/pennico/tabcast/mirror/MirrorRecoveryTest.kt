@@ -67,6 +67,24 @@ class MirrorRecoveryTest {
         repeat(50) { i -> assertEquals(0, r.lost(i * 10_000L, 20)) }
     }
 
+    /** Each encoder takes 8 s to fail and makes no frame: never ten in a minute, and the TV shows nothing. */
+    @Test fun anEncoderThatNeverMakesAFrameStopsMirroring() {
+        val r = started()
+        val levels = (0 until 5).map { r.lost(1_000L + it * 8_000, 0) }
+        assertEquals(listOf(0, 0, 0, 0, -1), levels)
+    }
+
+    /** Five quick losses without a frame (another app takes the chip) aren't enough: the pause between them is short. */
+    @Test fun aQuickBurstWithoutFramesIsNotEnoughToStop() {
+        val r = started()
+        repeat(6) { assertEquals(0, r.lost(1_000L + it * 2_000, 0)) }
+    }
+
+    @Test fun aFrameInBetweenStartsTheCountAgain() {
+        val r = started()
+        repeat(12) { assertEquals("loss $it", 0, r.lost(it * 10_000L, if (it % 4 == 3) 1 else 0)) }
+    }
+
     /** A tablet without a hardware VP8 encoder: the software level is used from the start. */
     @Test fun atTheStartALevelWithNoEncoderIsSkipped() {
         val r = MirrorRecovery(2)

@@ -64,6 +64,8 @@ class MiniHttp(private val port: Int, private val handler: (Req) -> Resp, privat
     /** Connections open now. */
     internal val openConnections: Int get() = perAddress.values.sum()
 
+    /** Makes the listening socket (tests make its accept() fail). */
+    internal var newServerSocket: () -> ServerSocket = { ServerSocket() }
     @Volatile private var server: ServerSocket? = null
     private val pool = ThreadPoolExecutor(0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, SynchronousQueue()) { r ->
         Thread(r, "web-remote").apply { isDaemon = true }
@@ -74,13 +76,13 @@ class MiniHttp(private val port: Int, private val handler: (Req) -> Resp, privat
     val localPort: Int get() = server?.localPort ?: port
 
     fun start() {
-        val s = ServerSocket()
+        val s = newServerSocket()
         s.reuseAddress = true
         s.bind(InetSocketAddress(port))
         server = s
         Thread({
             while (!s.isClosed) {
-                val c = try { s.accept() } catch (e: Throwable) { break }
+                val c = s.acceptNext(log = { log("web remote: $it") }) ?: break
                 val from = c.inetAddress
                 try {
                     if (perAddress.merge(from, 1, Int::plus)!! > MAX_PER_ADDRESS) throw IllegalStateException("this device has its share")

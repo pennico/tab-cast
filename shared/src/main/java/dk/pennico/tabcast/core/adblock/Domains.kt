@@ -40,6 +40,23 @@ object Domains {
         return parts.takeLast(n).joinToString(".")
     }
 
+    /** Well-known names under which every customer has a site of their own. */
+    private val HOSTING = setOf("github.io", "gitlab.io", "pages.dev", "workers.dev", "netlify.app", "vercel.app", "web.app",
+        "firebaseapp.com", "appspot.com", "blogspot.com", "herokuapp.com", "cloudfront.net", "amazonaws.com",
+        "azurewebsites.net", "windows.net", "azureedge.net", "fastly.net", "akamaized.net", "b-cdn.net", "r2.dev", "fly.dev",
+        "onrender.com", "wordpress.com", "duckdns.org")
+
+    /**
+     * Whether the sites under [host] belong to different people: a country's second level (co.uk, com.au) or a hosting
+     * service's name (github.io). A small rule like [site], not the public suffix list: the names it doesn't know count as
+     * one site.
+     */
+    fun isSharedSuffix(host: String): Boolean {
+        val h = host.lowercase().trimEnd('.')
+        val parts = h.split('.')
+        return parts.size < 2 || h in HOSTING || (parts.size == 2 && parts[1].length == 2 && parts[0] in SECOND_LEVELS)
+    }
+
     /** Start indexes of the host and its parent domains, most specific first ("a.b.c" -> 0, 2, 4). */
     fun suffixStarts(host: String): IntArray {
         var n = 1

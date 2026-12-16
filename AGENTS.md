@@ -28,8 +28,9 @@ a debug build again: a debug APK (`dist/*-debug.apk`) doesn't install over a rel
    same versionName); CHANGELOG entry.
 2. What's new: `tools/fdroid/whatsnew/app-<versionCode>.txt` and `tv-<versionCode>.txt` (plain words, public; both
    apps show them in their updater).
-3. `tools/build.sh --pair` (lint 0 issues, all tests green). Optionally re-record and `--replay`; `jstest/run.sh
-   --remote-shot` when the web remote changed.
+3. `tools/build.sh --pair` (lint 0 issues, all tests green). Run the tests on Linux at least once per release: the
+   connection limit tests need more loopback addresses (127.0.0.2, …) than macOS has and are skipped there.
+   Optionally re-record and `--replay`; `jstest/run.sh --remote-shot` when the web remote changed.
 4. `scripts/scan-private.sh` (and on an unpacked `git archive` of the commit).
 5. Commit, then tag the release commit: `git tag -a v<version>`.
 6. `tools/release.sh` on that clean, tagged tree: tests again, both release APKs, their checks (signer certificate
@@ -123,13 +124,15 @@ whether it is up to date).
 - MirrorEncoder is async (MediaCodec.Callback on the mirror thread), never throws after its constructor and reports a
   lost codec once (`onLost`). MirrorService makes a new one (`MirrorRecovery`, pure, `MirrorRecoveryTest` replays
   logged sessions): the same level after 0.3 s, 1 s, 2 s; a step down (software 640x480 15 fps) only to a level that
-  has produced frames in this session; stop after 10 losses in a minute, with the reason on the tablet and the TV
-  (STATE `why`). Software at the start only when no hardware VP8 encoder exists; a hardware encoder that can't be made
-  (busy) is retried 3 times, then `BUSY`. The policies are pure classes with JVM tests (`EncoderRequests`,
-  `MirrorFrames`, `LatestPicture`, `CaptureGeometry`, `MirrorNotice`).
+  has produced frames in this session; stop after 10 losses in a minute, or 5 in a row without a frame over at least
+  30 s, with the reason on the tablet and the TV (STATE `why`). Timestamps come from `PtsClock` (evenly spaced), never
+  from the capture time. Software at the start only when no hardware VP8 encoder exists; a hardware encoder that
+  can't be made (busy) is retried 3 times, then `BUSY`. The policies are pure classes with JVM tests
+  (`EncoderRequests`, `MirrorFrames`, `LatestPicture`, `CaptureGeometry`, `MirrorNotice`, `PtsClock`).
 - Key frames: the TV asks about once a second while it waits; each ask is answered (at most one per 900 ms): a
   moving screen gets a key frame from the encoder, a still one a replay of the frames since the last key frame
-  through the link's control queue (never dropped, paced so the TV's 10-frame queue isn't overrun).
+  through the link's control queue (never dropped, paced so the TV's 10-frame queue isn't overrun). When that queue
+  does run over, the TV drops it and decodes nothing until a key frame comes.
 - Settings › Advanced › Mirroring test options (Prefs `mirrorTier`, `mirrorNoSettingChanges`, `mirrorRefeed`): encoder
   settings Full / Real-time / Minimal, no setParameters while running, re-send the last picture 5/s on a still
   screen. For a device test that tells timestamps vs constant bitrate vs setting changes apart; one change per run.

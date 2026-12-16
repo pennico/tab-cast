@@ -85,6 +85,36 @@ class MiniHttpLimitsTest {
         assertEquals(emptyList<String>(), uncaught)
     }
 
+    /** accept() can fail for a moment (too many open files, a connection gone already): the server goes on listening. */
+    @Test fun aFailedAcceptDoesNotEndTheServer() {
+        val fails = java.util.concurrent.atomic.AtomicInteger(2)
+        val h = MiniHttp(0, { MiniHttp.Resp.text(200, "ok") }).also { servers += it }
+        h.newServerSocket = {
+            object : java.net.ServerSocket() {
+                override fun accept(): Socket = if (fails.getAndDecrement() > 0) throw java.net.SocketException("Too many open files") else super.accept()
+            }
+        }
+        h.start()
+        assertEquals(200, rawStatus(h.localPort, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+        assertTrue(fails.get() < 0)
+    }
+
+    /** Errors that stay don't spin or fill the log, and a closed socket ends the wait. */
+    @Test fun acceptIsTriedAgainAfterAPauseUntilTheSocketCloses() {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val logs = CopyOnWriteArrayList<String>()
+        val ended = CountDownLatch(1)
+        val ss = object : java.net.ServerSocket() {
+            override fun accept(): Socket { calls.incrementAndGet(); throw java.net.SocketException("Too many open files") }
+        }
+        Thread { if (ss.acceptNext(log = { logs += it }, pauseMs = 50) == null) ended.countDown() }.start()
+        assertTrue(waitFor { calls.get() >= 3 })
+        assertEquals(1L, ended.count)
+        ss.close()
+        assertTrue(ended.await(3, TimeUnit.SECONDS))
+        assertEquals(logs.toString(), 1, logs.size)
+    }
+
     /** Only names a local network gives the TV are served: a web site's name pointed at the TV (DNS rebinding) is not. */
     @Test fun hostMustBeALocalName() {
         val h = server()

@@ -98,6 +98,7 @@ class RelaySessionTest {
     private fun get(url: String): Pair<Int, ByteArray> {
         val c = URL(url).openConnection() as HttpURLConnection
         c.instanceFollowRedirects = true
+        c.readTimeout = 20_000 // a relay that no longer answers fails the test instead of holding it up
         val code = c.responseCode
         val body = (if (code >= 400) c.errorStream else c.inputStream)?.readBytes() ?: ByteArray(0)
         return code to body
@@ -253,6 +254,13 @@ class RelaySessionTest {
         assertTrue(t.sameSite("https://www.localhost/y"))
         assertFalse(t.sameSite("http://a.192.0.2.1/"))
         assertFalse(t.sameSite("http://cdn.localhost/"))
+        // Nor does a name under which other people have their sites.
+        for ((page, other) in listOf("https://www.gov.uk/watch" to "https://other.gov.uk/", "https://co.uk/" to "https://shop.co.uk/",
+                "https://www.github.io/" to "https://someone.github.io/", "https://pages.dev/a" to "https://someone.pages.dev/"))
+            assertFalse(other, RelayServer.Session("c", mapOf("Referer" to page), { null }).sameSite(other))
+        // A site below such a name keeps its own subdomains.
+        for ((page, own) in listOf("https://www.tv.co.uk/watch" to "https://cdn.tv.co.uk/", "https://me.github.io/" to "https://cdn.me.github.io/"))
+            assertTrue(own, RelayServer.Session("d", mapOf("Referer" to page), { null }).sameSite(own))
     }
 
     @Test fun ownAddresses() {
@@ -371,6 +379,73 @@ class RelaySessionTest {
         assertEquals(200, get(relay.url(hp, t, "$castBase/seg0.ts")).first)
     }
 
+    /** Too little memory for one request, or a class that fails to load: not an Exception, and still only that connection. */
+    @Test fun anErrorThatIsNoExceptionEndsOnlyThatConnection() {
+        val uncaught = CopyOnWriteArrayList<String>()
+        val old = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught += "$e" } // on Android this ends the app
+        try {
+            val s = relay.open(mapOf("Referer" to "https://video.example/watch")) { throw OutOfMemoryError("test") }
+            assertEquals("", rawStatus(relay.url(hp, s, "$castBase/seg0.ts").substringAfter(hp)))
+            assertTrue(relay.lastError.toString(), relay.lastError?.contains("OutOfMemoryError") == true)
+            val t = relay.open(emptyMap())
+            assertEquals(200, get(relay.url(hp, t, "$castBase/seg0.ts")).first)
+        } finally { Thread.setDefaultUncaughtExceptionHandler(old) }
+        assertEquals(emptyList<String>(), uncaught.toList())
+    }
+
+    /** accept() can fail for a moment (too many open files): the relay goes on listening. */
+    @Test fun aFailedAcceptDoesNotEndTheRelay() {
+        relay.stop()
+        val fails = java.util.concurrent.atomic.AtomicInteger(2)
+        relay.newServerSocket = { port ->
+            object : java.net.ServerSocket(port) {
+                override fun accept(): Socket = if (fails.getAndDecrement() > 0) throw java.net.SocketException("Too many open files") else super.accept()
+            }
+        }
+        relay.start(0)
+        val s = session()
+        assertEquals(200, get(relay.url(hp, s, "$castBase/seg0.ts")).first)
+        assertTrue(fails.get() < 0)
+    }
+
+    /**
+     * A plain http fetch goes to the address that was checked, not to a second lookup's (DNS rebinding). Only the
+     * relay's own lookup knows this name, so the fetch works only when its answer is used.
+     */
+    @Test fun plainHttpGoesToTheCheckedAddress() {
+        var host: String? = null
+        val site = FakeHttp { _, _, h -> host = h["host"]; FakeHttp.Resp(200, "video/mp2t", ByteArray(7)) }
+        try {
+            var lookups = 0
+            relay.isLocal = { false } // the stand-in's loopback address counts as one on the internet
+            relay.resolve = { h -> assertEquals("cast.invalid", h); lookups++; listOf(InetAddress.getByName("127.0.0.1")) }
+            val s = session()
+            val (code, body) = get(relay.url(hp, s, "http://cast.invalid:${site.port}/seg.ts"))
+            assertEquals(relay.lastError, 200, code)
+            assertEquals(7, body.size)
+            assertEquals("cast.invalid:${site.port}", host) // the server still sees the name
+            assertEquals("the cast's own check and the request's", 2, lookups)
+        } finally { site.close() }
+    }
+
+    /** The first address of a name may not answer (no IPv6 here): the next one is tried, and the last error is thrown. */
+    @Test fun theNextCheckedAddressIsTriedWhenOneDoesNotAnswer() {
+        val v4 = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val v6 = InetAddress.getByName("::1")
+        java.net.ServerSocket(0, 5, v4).use { ss -> // listens on 127.0.0.1 only: ::1 refuses
+            thread(isDaemon = true) {
+                ss.accept().use { c ->
+                    c.getInputStream().read(ByteArray(4096))
+                    c.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+            }
+            val url = "http://cast.invalid:${ss.localPort}/seg.ts"
+            assertEquals(200, Http.open(url, emptyMap(), connectTimeout = 2000, beforeHop = { listOf(v6, v4) }).code)
+            assertTrue(try { Http.open(url, emptyMap(), connectTimeout = 2000, beforeHop = { listOf(v6) }); false } catch (e: IOException) { true })
+        }
+    }
+
     @Test fun failedLookupOfTheCastIsTriedAgain() {
         var calls = 0
         relay.resolve = { h ->
@@ -423,9 +498,12 @@ class RelaySessionTest {
             v4(100, 64, 0, 9), v4(0, 0, 0, 0), v4(224, 0, 0, 251), v4(255, 255, 255, 255),
             a("::1"), a("fe80::9"), a("fd00::9"), InetAddress.getByAddress(ByteArray(16) { i ->
                 when (i) { 10, 11 -> -1; 12 -> 192.toByte(); 13 -> 168.toByte(); 14 -> 77; 15 -> 9; else -> 0 }
-            }))
+            }),
+            // The private address above and loopback inside IPv6 addresses: NAT64, 6to4, IPv4-compatible.
+            a("64:ff9b::c0a8:4d09"), a("64:ff9b:1::c0a8:4d09"), a("64:ff9b::7f00:1"), a("2002:c0a8:4d09::1"), a("2002:7f00:1::"), a("::c0a8:4d09"))
         for (x in local) assertTrue(x.toString(), RelayServer.isLocalAddress(x))
-        val public = listOf(v4(203, 0, 113, 7), v4(198, 51, 100, 9), v4(100, 128, 0, 9), v4(172, 32, 0, 9), a("2001:db8::9"))
+        val public = listOf(v4(203, 0, 113, 7), v4(198, 51, 100, 9), v4(100, 128, 0, 9), v4(172, 32, 0, 9), a("2001:db8::9"),
+            a("64:ff9b::cb00:7107"), a("2002:cb00:7107::1"), a("64:ff9b:1::cb00:7107"))
         for (x in public) assertFalse(x.toString(), RelayServer.isLocalAddress(x))
     }
 

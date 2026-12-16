@@ -14,6 +14,10 @@ package dk.pennico.tabcast.mirror
  * level it stops. Levels are only ever left towards more modest ones, so a session that started on hardware never
  * has a lower level with frames: in practice it stays on hardware and stops, it never falls back to software.
  *
+ * 0.6.2: an encoder that makes no frame at all ends the same way when each one takes so long to fail that [windowMs]
+ * never holds [giveUpLosses]: after [giveUpEmpty] losses in a row without a frame, over at least [emptyMs]. The TV
+ * shows nothing new all that time. A still screen doesn't count: each new encoder gets the last picture again.
+ *
  * At the start (before [made]) a level this tablet has no encoder for is skipped ([absent]), so a tablet without a
  * hardware VP8 encoder uses the software one. An encoder that exists but can't be made now (another app holds the video
  * chip) is retried at the same level up to [retriesWhenUnavailable] times in a row ([unavailable]); at the start
@@ -25,12 +29,17 @@ class MirrorRecovery(
     private val giveUpLosses: Int = 10,
     private val windowMs: Long = 60_000,
     private val retriesWhenUnavailable: Int = 3,
+    private val giveUpEmpty: Int = 5,
+    private val emptyMs: Long = 30_000,
 ) {
     var level = 0; private set
     private val losses = ArrayDeque<Long>()
     private val worked = BooleanArray(levels)
     private var started = false
     private var unavailableInARow = 0
+    /** Encoders lost one after the other without a single frame. */
+    private var emptyInARow = 0
+    private var firstEmptyMs = 0L
     /** Encoders lost in this mirroring session, for the log. */
     var lostTotal = 0; private set
 
@@ -43,10 +52,10 @@ class MirrorRecovery(
      */
     fun lost(nowMs: Long, frames: Long = 0): Int {
         lostTotal++
-        if (frames > 0) worked[level] = true
+        if (frames > 0) { worked[level] = true; emptyInARow = 0 } else if (emptyInARow++ == 0) firstEmptyMs = nowMs
         losses.addLast(nowMs)
         while (losses.isNotEmpty() && losses.first() < nowMs - windowMs) losses.removeFirst()
-        if (losses.size >= giveUpLosses) return stepDown()
+        if (losses.size >= giveUpLosses || (emptyInARow >= giveUpEmpty && nowMs - firstEmptyMs >= emptyMs)) return stepDown()
         return level
     }
 
@@ -78,6 +87,7 @@ class MirrorRecovery(
     /** The next level down that has produced frames in this session, or -1 (stop). */
     private fun stepDown(): Int {
         losses.clear()
+        emptyInARow = 0
         for (l in level + 1 until levels) if (worked[l]) { level = l; return l }
         return -1
     }

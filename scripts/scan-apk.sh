@@ -3,7 +3,7 @@
 # Scans built APKs for private patterns. scripts/scan-private.sh skips binary files, so this turns an APK's contents
 # into text first and runs scan-private.sh over that:
 #   - the string table of every classes*.dex (read from the dex format: no random bytes from code or data)
-#   - the readable strings of the native libraries (lib/*/*.so, with `strings`)
+#   - the readable strings of the native libraries (lib/*/*.so, with GNU or LLVM `strings`)
 #   - the resource strings (`aapt2 dump strings`) and the manifest (`aapt2 dump xmltree`), when aapt2 is on the PATH
 #     (tools/env.sh puts the SDK's build-tools there)
 #   - every text file in the APK (assets, META-INF, …) as it is; the third-party filter lists (assets/filters/<list>.txt,
@@ -34,7 +34,13 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ $# -gt 0 ] || { echo "usage: scripts/scan-apk.sh [--keep <dir>] [--accept] <apk>..." >&2; exit 2; }
-command -v strings >/dev/null || { echo "scan-apk: 'strings' (binutils) is needed" >&2; exit 1; }
+# GNU or LLVM strings: Apple's stops with an error on some entries. The Android NDK has llvm-strings.
+STRINGS=
+for s in strings gstrings llvm-strings "${ANDROID_HOME:-$HOME/Library/Android/sdk}"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-strings; do
+    case $("$s" --version 2>/dev/null </dev/null || true) in *GNU*|*LLVM*) STRINGS=$s; break ;; esac
+done
+[ -n "$STRINGS" ] || { echo "scan-apk: GNU 'strings' (binutils) or llvm-strings (Android NDK) is needed" >&2; exit 1; }
+sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; }
 AAPT2=$(command -v aapt2 || true)
 [ -n "$AAPT2" ] || echo "scan-apk: aapt2 not on the PATH: resource strings and the manifest are scanned as raw strings only" >&2
 # A dex file's string table: header string_ids_size (0x38) and string_ids_off (0x3c); each id points at a ULEB128
@@ -74,7 +80,7 @@ for apk in "$@"; do
             lib/*.zip.so) python3 -I -m zipfile -l "$x/$e" | cut -d' ' -f1 > "$t/$e.names.txt"; continue ;;
         esac
         if grep -Iq . "$x/$e" 2>/dev/null || [ ! -s "$x/$e" ]; then cp "$x/$e" "$t/$e"
-        else strings -a -n 6 "$x/$e" > "$t/$e.strings.txt"; fi
+        else "$STRINGS" -a -n 6 "$x/$e" > "$t/$e.strings.txt"; fi
     done < "$tmp/entries"
     if [ -n "$AAPT2" ]; then
         "$AAPT2" dump strings "$apk" > "$t/resources.arsc.aapt2.txt"
@@ -91,7 +97,7 @@ for apk in "$@"; do
         [ -n "$hit" ] || continue
         f=${hit%:*}; l=${hit##*:}
         if [ "$f" != "$hit" ] && [[ $l =~ ^[0-9]+$ ]] && [ -f "$t/$f" ]; then
-            h=$(sed -n "${l}p" "$t/$f" | sha256sum | cut -d' ' -f1)
+            h=$(sed -n "${l}p" "$t/$f" | sha256 | cut -d' ' -f1)
             if [ $ACCEPT = 1 ]; then
                 mkdir -p "${ALLOW%/*}"; grep -qx "$h" "$ALLOW" 2>/dev/null || echo "$h" >> "$ALLOW"; known=$((known + 1)); continue
             fi
