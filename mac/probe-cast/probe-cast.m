@@ -386,7 +386,7 @@ static int cmd_play(void) {
         ok = ok && cc_media_subtitles(&d, 1) == 0;
         cc_media_status(&d);
         step(on == 1 && off == 0 && d.active_tracks == 1 && ok, "subtitle track on / off / on");
-        LOG("  (look at the TV: are the subtitles shown? the owner checks this)");
+        LOG("  (look at the TV: are the subtitles shown?)");
     }
 
     LOG("holding for %d s (Ctrl-C ends)…", O.hold);
@@ -861,7 +861,7 @@ static int cmd_mirror(void) {
     double late_pct = v->played ? 100.0 * v->late / v->played : 100;
     int steady = windows > 0 && slow_windows == 0 && v->dropped <= v->frames / 100 && late_pct < 1.0 && v->played > 0;
     step(steady, "steady frame rate, under 1% dropped and under 1% played late (the TV's own log)");
-    LOG("(sound in sync is the owner's check: the flash and the beep together on the TV)");
+    LOG("(sound in sync is checked by eye: the flash and the beep together on the TV)");
     jnum("seconds", run);
     jnum("video_frames", v->frames);
     jnum("video_fps", v->frames / run);

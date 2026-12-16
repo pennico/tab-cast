@@ -2,7 +2,8 @@ Tab Cast for Mac: installing it on your Mac
 ===========================================
 
 Tab Cast for Mac sends a window, the whole screen, or a second screen of your Mac (picture and sound) to a TV that runs
-Tab Cast TV. It works on Apple silicon and Intel Macs with macOS 13 or later.
+Tab Cast TV, or to a Chromecast without Google TV (then also films from the Mac and videos from web pages). It works
+on Apple silicon and Intel Macs with macOS 13 or later.
 
 1. Unzip "Tab Cast for Mac ….zip" (double-click it) and drag "Tab Cast" into the Applications folder.
 
@@ -18,9 +19,11 @@ Tab Cast TV. It works on Apple silicon and Intel Macs with macOS 13 or later.
    says the best quality this Mac can send. Send that file back if you were asked for it. It holds no names,
    serial numbers or addresses.
 
-4. Connect to the TV (the Mac must be on the same Wi-Fi as the TV, with Tab Cast TV open on it):
-   TV icon › Add the TV… and type the TV's address as Tab Cast TV's start screen shows it. Then type the 6-digit code the TV shows.
-   If the TV shows no code, choose "Pair a device" on the TV.
+4. Choose the TV (the Mac must be on the same Wi-Fi as the TV): TV icon › Choose the TV.
+   - A Chromecast: pick it in the list. The first time you play a film, macOS asks whether Tab Cast may accept
+     incoming connections: click Allow (the Chromecast fetches the film from the Mac).
+   - A TV with Tab Cast TV open on it: "Add a Tab Cast TV by Address…" and type the address Tab Cast TV's start
+     screen shows. Then type the 6-digit code the TV shows. If the TV shows no code, choose "Pair a device" on the TV.
 
 5. Cast:
    - Use the TV as a Second Screen: the TV becomes a screen of its own, right of the Mac's. Put the game on it with
@@ -29,7 +32,14 @@ Tab Cast TV. It works on Apple silicon and Intel Macs with macOS 13 or later.
    macOS asks once for Screen & System Audio Recording, and for Accessibility the first time you move a window.
    Allow them, then choose the menu item again.
 
-6. Stop: TV icon › Stop Casting.
+   With a Chromecast also:
+   - Cast a File…: a film or a song from the Mac, with its subtitle files.
+   - Send This Tab to the TV, Send a Link…, or select a link › right-click › Services › Send to the TV with Tab
+     Cast: the video of a web page.
+   Films a Chromecast can't play as they are (MKV, HEVC, …) and web videos need two free tools from Homebrew
+   (https://brew.sh): brew install ffmpeg yt-dlp
+
+6. Stop: TV icon › Stop Casting (or Stop Playing).
 
 The game's sound plays on the TV and the Mac stays silent while it does (macOS 14.2 or later; on older macOS the Mac
 plays it too: turn the Mac's volume down).

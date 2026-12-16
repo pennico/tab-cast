@@ -9,6 +9,10 @@ Two apps that work together:
   remote) opens pages in; it plays their video full screen with Media3, keeps films from the tablet in a rolling
   cache, shows the mirrored screen, and updates itself from its F-Droid repo.
 
+**Tab Cast for Mac** (menu bar app, macOS 13+) sends a window, the screen or a second screen of a Mac to Tab Cast
+TV, and since 0.7.0 also plays to a **Chromecast without Google TV** (a window or the screen, files and web links): see
+"Tab Cast for Mac and Chromecasts without Google TV".
+
 Open a page in Tab Cast, start the video, tap **Cast**. Or, in any browser, **Share → Cast to TV**. Videos on the
 tablet: **Cast a file**, or Share → Cast to TV from VLC, Files, Gallery. Anything else: **Mirror screen**.
 
@@ -272,6 +276,47 @@ JNI `app/src/main/jni/mirror_jni.c` + `native/yuv.c`), receiver `tv/.../TvMirror
 - while mirroring, the remotes, the notification and the lock screen offer no seek or play/pause, only Stop
 - everything on the screen and its sound cross the Wi-Fi unencrypted: see "Network and privacy"
 
+## Tab Cast for Mac and Chromecasts without Google TV (0.7.0)
+
+Older Chromecasts (the dongles without Google TV; tested on a 2nd generation) can't run Tab Cast TV. Tab Cast
+for Mac uses what every Chromecast already has instead: the **mirroring receiver** (Cast Streaming) for a window or
+the screen, and the **Default Media Receiver** for files and links. The sender is `mac/castcore/`, plain C on Apple's
+frameworks: discovery (mDNS), the Cast protocol over TLS (its own small protobuf and JSON code, fuzzed with `make -C
+mac/castcore fuzz`), Cast Streaming (AES-CTR, RTP/RTCP with the receiver's frame log, NACK and key-frame requests), a
+file server with Range requests, and a subtitle converter. `mac/probe-cast/` is a command-line probe of the same code.
+
+In the menu: **Choose the TV** lists the Chromecasts on the Wi-Fi next to the Tab Cast TV. With a Chromecast chosen:
+
+- **Cast a Window / Cast the Whole Screen / Use the TV as a Second Screen**: H.264 and Opus. Qualities: Film (1080p,
+  0.4 s behind), Smooth (1080p, 0.2 s), Light (720p, 0.1 s). The bitrate goes down by itself when frames come late.
+- **Cast a File…**: ffprobe looks at the file; what the Chromecast plays (MP4/MOV with 8-bit H.264 up to 1080p and
+  AAC/MP3, WebM with VP8, sound files) is served as it is, the rest is converted while it plays (ffmpeg,
+  VideoToolbox H.264 and AAC into HLS on a fixed 4-second grid: the TV shows the full length and can seek anywhere).
+  Subtitle files with the film's name, and text subtitles inside the film, are in the Subtitles menu.
+- **Send This Tab to the TV / Send a Link… / Services ▸ Send to the TV with Tab Cast**: yt-dlp finds the page's
+  video (best up to 1080p, H.264 and AAC first) and the Mac converts it as above. The page's subtitles are offered.
+- **Controls**: Pause/Play, Back 10 s, Forward 30 s, Go To…, the TV's volume and Mute, the Mac's media keys. When
+  another phone or computer takes the Chromecast over, Tab Cast stops and says so.
+
+**The link relay.** ffmpeg reads a web video only through a relay on `127.0.0.1` (never reachable from the Wi-Fi),
+which sends what the site needs the way a browser would and no further: cookies only to the domains they were set
+for; `Authorization` and any other header that isn't plain browser furniture only where the cookies go (with no
+cookies, only to the video's own host), only over HTTPS when the video came over HTTPS, and never across a redirect
+to another site. HLS playlists are rewritten so their segments and keys come through it too. It follows yt-dlp's
+hints for the download (`http_chunk_size`: fetched in pieces of that size; `available_at`: not before that time).
+Nothing comes from the browser: no browser cookies are read.
+
+Limits:
+
+- **H.264 only** towards the Chromecast (VP8 is not used).
+- **ffmpeg and yt-dlp are optional** (`brew install ffmpeg yt-dlp`): without ffmpeg only the files a Chromecast plays
+  as they are work; links need both. **Check This Mac for Casting** says what is installed.
+- **The Mac serves or converts while it plays**: it stays awake by itself until the film ends or you stop it.
+- Pages that need a login don't work with a Chromecast (no browser cookies, by design), nor do DRM streams. Live
+  streams play without seeking.
+- macOS asks once whether Tab Cast may **accept incoming connections**: allow it, or the Chromecast can't fetch the
+  film (Tab Cast says so when that happens).
+
 ## Web remote and pairing (0.3.0)
 
 Tab Cast TV also serves a **web remote** on port 46897 (`tv/.../WebRemote.kt`, page `tv/src/main/assets/remote/`),
@@ -425,6 +470,9 @@ or public one). What crosses the Wi-Fi unencrypted:
 - the relay on the tablet (8642): the stream it passes to the TV (it fetches from the site with the page's cookies;
   those go only to the cast's own hosts, see "How it works");
 - the film server on the tablet (a random port): the film and its subtitle file;
+- Tab Cast for Mac with a Chromecast: the Cast protocol to the Chromecast is TLS (port 8009) and the mirrored picture
+  and sound are encrypted (AES-CTR), but the Mac's file server (a random port, random paths) sends films, converted
+  web videos and subtitles to it in plain HTTP; the link relay listens on `127.0.0.1` only;
 - FCast (46899): the stream address with the page's headers, including **Cookie** and **Referer**, which the receiver
   sends with every request for that stream;
 - **Mirror screen**: the whole screen and its sound, with everything on it (what you type, notifications, other
