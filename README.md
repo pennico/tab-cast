@@ -565,3 +565,5 @@ version. See `LICENSE`; the source files carry SPDX licence headers. Third-party
 their licences: `THIRD_PARTY.md`. Both apps show the same in a **Licences and source code** page (tablet: Settings ›
 Help; Tab Cast TV: its start screen), with the notices the libraries ask for and the full licence texts; it works
 offline and is made from `THIRD_PARTY.md` by `tools/make-licences.py`.
+
+Contributions: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports go through private reporting: [SECURITY.md](SECURITY.md).

@@ -13,7 +13,7 @@ this file or a library version (`python3 tools/make-licences.py --check` says wh
 
 | Component | Used in | Licence | Source |
 |---|---|---|---|
-| youtubedl-android `library` and `common` 0.18.1 (JunkFood02 fork) | tablet | GPL-3.0 | https://github.com/yausername/youtubedl-android |
+| youtubedl-android `library` and `common` 0.18.1 (Maven group `io.github.junkfood02.youtubedl-android`) | tablet | GPL-3.0 | https://github.com/yausername/youtubedl-android/tree/0.18.1 (tag 0.18.1, commit d725d5c9a18c3a99a13ee0308bf78275dc310760) |
 | ↳ yt-dlp (bundled, updated at runtime) | tablet | Unlicense | https://github.com/yt-dlp/yt-dlp |
 | ↳ CPython 3.12 (`libpython.so`, and in the archive `libpython.zip.so` Python itself: `libpython3.12.so`, `libpython3.so` and the standard library) | tablet | PSF-2.0 | https://www.python.org/ |
 | ↳ the other libraries in `libpython.zip.so`: see "In the bundled Python build" below | tablet | each its own (below) | |
@@ -40,7 +40,13 @@ shapes of Google's Material Icons (Apache-2.0).
 ### In the bundled Python build (`libpython.zip.so`)
 
 The youtubedl-android library ships CPython as an archive built from Termux packages
-(https://github.com/termux/termux-packages, which holds the build recipe of each library). Besides Python itself it holds:
+(https://github.com/termux/termux-packages, which holds the build recipe of each library: the upstream source address,
+its SHA-256 and Termux's patches). youtubedl-android does not record which Termux commit it built from (its 0.18.1
+archive came with the commit "Bump python 3.12.11", 2025-09-27). The versions found in the archive are the ones the
+Termux recipes have together from commit c855a09b4cd7efea1fd80a34b3f428ea18645205 (2025-09-25) up to the parent of
+860d189e7280b1bc49a30c62a08d80509250193d (2025-10-18, which moves Python to 3.12.12): the recipes at
+https://github.com/termux/termux-packages/tree/c855a09b4cd7efea1fd80a34b3f428ea18645205/packages
+are the reference for the sources below. Besides Python itself the archive holds:
 
 | Component | Licence | Source |
 |---|---|---|
@@ -52,15 +58,15 @@ The youtubedl-android library ships CPython as an archive built from Termux pack
 | SQLite 3.50.4 (`libsqlite3`) | public domain | https://www.sqlite.org/ |
 | Expat 2.7.3 (`libexpat`) | MIT | https://libexpat.github.io/ |
 | ncurses 6.5 (`libncurses`, `libncursesw`, `libtinfo`, `libtic`, `libform`, `libformw`, `libmenu`, `libmenuw`, `libpanel`, `libpanelw`, `libcurses`, `libtermcap`) | X11 (MIT-style) | https://invisible-island.net/ncurses/ |
-| GNU Readline 8.3 (`libreadline`, `libhistory`) | GPL-3.0-or-later | https://ftp.gnu.org/gnu/readline/ |
-| GNU dbm 1.26 (`libgdbm`, `libgdbm_compat`) | GPL-3.0-or-later | https://ftp.gnu.org/gnu/gdbm/ |
+| GNU Readline 8.3 with official patch 1 (Termux 8.3.1; `libreadline`, `libhistory`) | GPL-3.0-or-later | https://ftp.gnu.org/gnu/readline/readline-8.3.tar.gz and https://ftp.gnu.org/gnu/readline/readline-8.3-patches/ ; recipe and patches: https://github.com/termux/termux-packages/tree/c855a09b4cd7efea1fd80a34b3f428ea18645205/packages/readline |
+| GNU dbm 1.26 (`libgdbm`, `libgdbm_compat`) | GPL-3.0-or-later | https://ftp.gnu.org/gnu/gdbm/gdbm-1.26.tar.gz ; recipe: https://github.com/termux/termux-packages/tree/c855a09b4cd7efea1fd80a34b3f428ea18645205/packages/gdbm |
 | Termux's crypt(3) implementation (`libcrypt`) | BSD-2-Clause | https://github.com/termux/termux-packages/tree/master/packages/libcrypt |
 | Termux libandroid-support (`libandroid-support`) | Apache-2.0 and MIT (parts from musl) | https://github.com/termux/libandroid-support |
 | Termux libandroid-posix-semaphore (`libandroid-posix-semaphore`) | MIT (from musl) | https://github.com/termux/termux-packages/tree/master/packages/libandroid-posix-semaphore |
 | LLVM libc++ (`libc++_shared`) | Apache-2.0 with LLVM exception | https://github.com/llvm/llvm-project |
 | Mozilla's CA certificate list (`cert.pem`) | MPL-2.0 | https://curl.se/docs/caextract.html |
 | PyCryptodome 3.23.0 (Python package `Cryptodome`) | BSD-2-Clause and public domain | https://www.pycryptodome.org/ |
-| Mutagen 1.47.0 (Python package `mutagen`) | GPL-2.0-or-later | https://github.com/quodlibet/mutagen |
+| Mutagen 1.47.0 (Python package `mutagen`) | GPL-2.0-or-later | https://github.com/quodlibet/mutagen/tree/release-1.47.0 (tag release-1.47.0, commit e38a475b4e00e248e04c50901d75b526464550d3) |
 | QuickJS (`libquickjs.a`, used to build `libqjs.so`) | MIT | https://bellard.org/quickjs/ |
 
 ### Rust crates in the FCast sender SDK (`libfcast_sender_sdk.so`)
