@@ -7,7 +7,7 @@
 CC      = clang
 ARCH    = -arch arm64 -arch x86_64 -mmacosx-version-min=13.0
 CFLAGS  = -O2 -Wall -Wextra -fobjc-arc $(ARCH) -Isrc -Icastcore
-LIBS    = -framework Foundation -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
+LIBS    = -framework Foundation -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox -framework MediaPlayer \
           -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreAudio \
           -framework ApplicationServices -framework IOKit -framework Security -framework AudioToolbox -framework Network
 SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/convert.m src/relay.m src/weblink.m src/link.c src/sendq.c

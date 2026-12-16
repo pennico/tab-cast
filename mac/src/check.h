@@ -5,8 +5,9 @@
 
 #import <Foundation/Foundation.h>
 
-/** Runs the checks (about 3 s: it encodes a few seconds of test picture) and returns the report. Main thread. */
-NSString *TCCheckThisMac(void);
+/** Runs the checks (about 3 s: it encodes a few seconds of test picture) and returns the report. Main thread.
+ *  chromecasts: what the app's search found, each { model, ip, port } (only the model goes in the report). */
+NSString *TCCheckThisMac(NSArray<NSDictionary *> *chromecasts);
 
 /** YES on an Intel Mac (also when this app runs translated, which it shouldn't: it is universal). */
 BOOL TCIsIntelMac(void);

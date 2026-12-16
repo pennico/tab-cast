@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.0 (unreleased draft, Tab Cast for Mac): Chromecasts without Google TV
+
+Tab Cast for Mac only; the tablet and TV apps are unchanged. Tested on a Chromecast 2nd gen.
+
+1. **A Chromecast as the TV.** "Choose the TV" lists the Chromecasts on the Wi-Fi next to the Tab Cast TV. Nothing is
+   installed on the Chromecast: the Mac uses the receivers every Chromecast has.
+2. **Cast a window, the screen or a second screen** to it (Cast Streaming, H.264). The qualities are Film (1080p,
+   0.4 s behind), Smooth (1080p, 0.2 s) and Light (720p, 0.1 s). The Mac's sound plays on the TV (Opus).
+3. **Cast a File…** plays a film or a song from the Mac. Subtitle files with the same name come along: SubRip,
+   WebVTT, SSA/ASS, SAMI, MicroDVD, MPL2, SubViewer and TTML, in any of the usual encodings. Subtitles inside the
+   film are in the Subtitles menu too. The controls are Pause/Play, Back 10 s, Forward 30 s, Go To…, and the Mac's
+   media keys.
+4. **Films a Chromecast can't play** (MKV, AVI, HEVC, 10-bit, 4K, AC3/DTS sound) are converted on the Mac while
+   they play, with ffmpeg from Homebrew (`brew install ffmpeg`, optional). You can still seek anywhere.
+5. **Send This Tab to the TV, Send a Link… and Services ▸ Send to the TV with Tab Cast** send a web page's video to
+   a Chromecast. yt-dlp (`brew install yt-dlp`, optional) finds the video and the Mac converts it. The page's
+   subtitles are offered. A site's cookies and tokens go only to that site: the Mac reads the video through a local
+   relay that keeps them there. For a Tab Cast TV these items open the page on the TV, as before.
+6. **TV volume and Mute** in the menu while casting to a Chromecast. When another device takes the Chromecast over,
+   Tab Cast stops by itself and says so.
+7. **Check This Mac for Casting** also lists the Chromecasts it finds (whether each one answers) and whether
+   ffmpeg and yt-dlp are installed.
+
 ## 0.6.1 (2026-12-10, both apps): safer on the Wi-Fi, steadier films and mirroring, Check for updates on the TV
 
 Tab Cast for Mac: unchanged (0.6.0). Tablet versionCode 20, Tab Cast TV versionCode 18.

@@ -12,6 +12,7 @@
 #import "check.h"
 #import "chromecast.h"
 #import "filecast.h"
+#import <MediaPlayer/MediaPlayer.h>
 #include "link.h"
 
 static NSString *const kHost = @"tvHost", *const kTvName = @"tvName", *const kQuality = @"quality",
@@ -198,6 +199,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
         }
         [subs.submenu addItem:NSMenuItem.separatorItem];
         [self add:subs.submenu title:@"Choose a Subtitle File…" action:@selector(fileChooseSubtitles:)];
+        [self addVolume:m];
         [self add:m title:@"Stop Playing" action:@selector(stopCast:)];
     } else if (_engine.casting) {
         [self note:m text:_status ?: [NSString stringWithFormat:@"Casting %@", _engine.what]];
@@ -205,6 +207,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
             NSMenuItem *mv = [self add:m title:@"Move a Window to the TV" action:nil];
             mv.submenu = [self windowMenu:@selector(moveWindow:) excludingDisplay:_engine.tvDisplay];
         }
+        if (_cast) [self addVolume:m];
         [self add:m title:@"Stop Casting" action:@selector(stopCast:)];
     } else {
         if (_status.length) [self note:m text:_status];
@@ -405,6 +408,7 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 
 /** The Default Media Receiver's state changed: the film ended, or it couldn't play it. */
 - (void)mediaChanged:(TCMediaNow)now {
+    [self nowPlayingUpdate];
     if (!_file || strcmp(now.state, "IDLE")) return;
     NSString *title = _file.title;
     // FINISHED long before the end: the Chromecast gave up fetching the film (macOS's firewall question unanswered, or
@@ -510,6 +514,7 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
         me->_status = nil;
         TCStayAwake(YES, NO); // the Mac converts it: it must not sleep, its screen may
         [me setIcon:YES];
+        [me nowPlayingStart];
     }];
 }
 
@@ -525,6 +530,7 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     _status = nil;
     TCStayAwake(YES, NO); // the Mac serves the film: it must not sleep, its screen may
     [self setIcon:YES];
+    [self nowPlayingStart];
 }
 
 - (void)filePlayPause:(id)s { (void)s; [_file playPause]; }
@@ -576,6 +582,7 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 
 - (void)stopCast:(id)s {
     (void)s;
+    [self nowPlayingStop];
     if (_file) { [_file stop]; _file = nil; }
     [_engine stop];
     [self closeLink];
@@ -585,7 +592,90 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     _status = nil;
 }
 
+// ---------------------------------------------------------------------------- the TV's volume (Chromecast)
+
+/** A slider for the Chromecast's own volume, and Mute. */
+- (void)addVolume:(NSMenu *)m {
+    if (!_cast) return;
+    TCMediaNow n = _cast.mediaNow;
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 250, 26)];
+    NSTextField *label = [NSTextField labelWithString:@"TV volume"];
+    label.frame = NSMakeRect(20, 4, 72, 18);
+    label.font = [NSFont menuFontOfSize:0];
+    NSSlider *sl = [NSSlider sliderWithValue:n.volume * 100 minValue:0 maxValue:100 target:self action:@selector(volumeSlid:)];
+    sl.frame = NSMakeRect(94, 3, 140, 20);
+    sl.continuous = NO;  // one request when let go
+    [v addSubview:label];
+    [v addSubview:sl];
+    NSMenuItem *it = [NSMenuItem new];
+    it.view = v;
+    [m addItem:it];
+    NSMenuItem *mute = [self add:m title:@"Mute the TV" action:@selector(tvMute:)];
+    mute.state = n.muted ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)volumeSlid:(NSSlider *)s { [_cast setVolume:s.doubleValue / 100]; if (_cast.mediaNow.muted) [_cast setMuted:NO]; }
+- (void)tvMute:(id)s { (void)s; [_cast setMuted:!_cast.mediaNow.muted]; }
+
+// ---------------------------------------------------------------------------- media keys (a film on the Chromecast)
+
+- (void)nowPlayingStart {
+    MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
+    __weak TCApp *weak = self;
+    [c.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        (void)e; TCApp *me = weak; if (!me->_file) return MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+        [me->_file playPause]; return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [c.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        (void)e; TCApp *me = weak; if (!me->_file) return MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+        if (me->_file.paused) [me->_file playPause]; return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [c.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        (void)e; TCApp *me = weak; if (!me->_file) return MPRemoteCommandHandlerStatusNoActionableNowPlayingItem;
+        if (!me->_file.paused) [me->_file playPause]; return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    c.skipForwardCommand.preferredIntervals = @[ @30 ];
+    c.skipBackwardCommand.preferredIntervals = @[ @10 ];
+    [c.skipForwardCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        (void)e; TCApp *me = weak; if (!me->_file || me->_file.live) return MPRemoteCommandHandlerStatusCommandFailed;
+        [me->_file skip:30]; return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [c.skipBackwardCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        (void)e; TCApp *me = weak; if (!me->_file || me->_file.live) return MPRemoteCommandHandlerStatusCommandFailed;
+        [me->_file skip:-10]; return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [c.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        TCApp *me = weak; if (!me->_file || me->_file.live) return MPRemoteCommandHandlerStatusCommandFailed;
+        [me->_file seekTo:((MPChangePlaybackPositionCommandEvent *)e).positionTime]; return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [self nowPlayingUpdate];
+}
+
+- (void)nowPlayingUpdate {
+    if (!_file || !_cast) return;
+    TCMediaNow n = _cast.mediaNow;
+    BOOL playing = !strcmp(n.state, "PLAYING") || !strcmp(n.state, "BUFFERING") || !n.state[0];
+    NSMutableDictionary *info = [@{ MPMediaItemPropertyTitle: _file.title ?: @"",
+                                    MPMediaItemPropertyArtist: [NSString stringWithFormat:@"on %@", _cast.device.name ?: @"the TV"],
+                                    MPNowPlayingInfoPropertyPlaybackRate: @(playing ? 1.0 : 0.0),
+                                    MPNowPlayingInfoPropertyElapsedPlaybackTime: @(n.position) } mutableCopy];
+    if (n.duration > 0 && !_file.live) info[MPMediaItemPropertyPlaybackDuration] = @(n.duration);
+    if (_file.live) info[MPNowPlayingInfoPropertyIsLiveStream] = @YES;
+    MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo = info;
+    MPNowPlayingInfoCenter.defaultCenter.playbackState = playing ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+}
+
+- (void)nowPlayingStop {
+    MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
+    for (MPRemoteCommand *x in @[ c.togglePlayPauseCommand, c.playCommand, c.pauseCommand, c.skipForwardCommand, c.skipBackwardCommand,
+                                  c.changePlaybackPositionCommand ])
+        [x removeTarget:nil];
+    MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo = nil;
+    MPNowPlayingInfoCenter.defaultCenter.playbackState = MPNowPlayingPlaybackStateStopped;
+}
+
 - (void)castEnded:(NSString *)why {
+    [self nowPlayingStop];
     [self closeLink];
     [self closeCast];
     TCStayAwake(NO, NO);
@@ -655,7 +745,9 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 /** "Check This Mac": the report goes to Downloads (to send it on); the alert says the main points. */
 - (void)checkMac:(id)s {
     (void)s;
-    NSString *r = TCCheckThisMac();
+    NSMutableArray *casts = [NSMutableArray array];
+    for (TCCastDevice *c in _finder.devices) if (c.ip.length) [casts addObject:@{ @"model": c.model ?: @"Chromecast", @"ip": c.ip, @"port": @(c.port) }];
+    NSString *r = TCCheckThisMac(casts);
     NSDateFormatter *f = [NSDateFormatter new];
     f.dateFormat = @"yyyy-MM-dd HH.mm.ss";
     NSString *path = [NSString stringWithFormat:@"%@/Downloads/Tab Cast Mac check %@.txt", NSHomeDirectory(), [f stringFromDate:[NSDate date]]];
@@ -663,6 +755,7 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     NSMutableArray *main = [NSMutableArray array];
     for (NSString *line in [r componentsSeparatedByString:@"\n"]) {
         NSString *t = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([t hasPrefix:@"ffmpeg "] || [t hasPrefix:@"yt-dlp "]) [main addObject:t];
         if ([t hasPrefix:@"Model:"] || [t hasPrefix:@"Best quality:"] || [t hasPrefix:@"Mac silent while casting:"] || [t hasPrefix:@"Available:"])
             [main addObject:[t hasPrefix:@"Available:"] ? [@"Second screen " stringByAppendingString:[t lowercaseString]] : t];
     }

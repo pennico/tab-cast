@@ -7,6 +7,48 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <sys/sysctl.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#import "convert.h"
+
+/** Can this Mac open a TCP connection to ip:port within the time? */
+static BOOL reachable(NSString *ip, int port, int ms) {
+    struct sockaddr_in a = { .sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    if (inet_pton(AF_INET, ip.UTF8String, &a.sin_addr) != 1) return NO;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return NO;
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    BOOL ok = connect(s, (struct sockaddr *)&a, sizeof a) == 0;
+    if (!ok) {
+        struct pollfd p = { .fd = s, .events = POLLOUT };
+        int err = 0;
+        socklen_t el = sizeof err;
+        ok = poll(&p, 1, ms) == 1 && getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0;
+    }
+    close(s);
+    return ok;
+}
+
+/** The first line of `tool --version` (or -version), shortened. */
+static NSString *toolVersion(NSString *name) {
+    NSString *path = TCToolPath(name);
+    if (!path) return nil;
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:path];
+    t.arguments = [name isEqualToString:@"yt-dlp"] ? @[ @"--version" ] : @[ @"-hide_banner", @"-version" ];
+    NSPipe *o = [NSPipe pipe];
+    t.standardOutput = o;
+    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if (![t launchAndReturnError:NULL]) return @"installed, doesn't start";
+    NSData *d = [o.fileHandleForReading readDataToEndOfFile];
+    [t waitUntilExit];
+    NSString *first = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"].firstObject;
+    NSArray *w = [first componentsSeparatedByString:@" "];
+    return w.count >= 3 && [w[1] isEqualToString:@"version"] ? w[2] : (first.length ? first : @"installed");
+}
 
 static NSString *sysctlString(const char *name) {
     size_t n = 0;
@@ -110,7 +152,7 @@ static Speed encodeSpeed(CMVideoCodecType codec) {
 
 static NSString *yes(BOOL b) { return b ? @"yes" : @"no"; }
 
-NSString *TCCheckThisMac(void) {
+NSString *TCCheckThisMac(NSArray<NSDictionary *> *chromecasts) {
     NSMutableString *o = [NSMutableString string];
     NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
     BOOL intel = TCIsIntelMac();
@@ -170,5 +212,16 @@ NSString *TCCheckThisMac(void) {
     [o appendString:@"PERMISSIONS (macOS asks the first time each is needed)\n"];
     [o appendFormat:@"  Screen Recording:              %@\n", yes(CGPreflightScreenCaptureAccess())];
     [o appendFormat:@"  Accessibility (Move a Window): %@\n", yes(AXIsProcessTrusted())];
+    [o appendString:@"\nCHROMECASTS (without Google TV, on this Wi-Fi now)\n"];
+    if (!chromecasts.count) [o appendString:@"  None found (none on this Wi-Fi, or Local Network access is off for Tab Cast)\n"];
+    for (NSDictionary *c in chromecasts)
+        [o appendFormat:@"  %@: %@\n", c[@"model"] ?: @"Chromecast",
+                        reachable(c[@"ip"], [c[@"port"] intValue], 1500) ? @"reachable" : @"found, but its cast port doesn't answer this Mac"];
+    [o appendString:@"\nTOOLS (optional, from Homebrew: brew install ffmpeg yt-dlp)\n"];
+    for (NSString *tool in @[ @"ffmpeg", @"ffprobe", @"yt-dlp" ]) {
+        NSString *v = toolVersion(tool);
+        [o appendFormat:@"  %@ %@\n", [tool stringByPaddingToLength:8 withString:@" " startingAtIndex:0], v ?: ([tool isEqualToString:@"yt-dlp"] ? @"not installed: no links to a Chromecast"
+                                                                                      : @"not installed: files a Chromecast can't play aren't converted")];
+    }
     return o;
 }
