@@ -13,6 +13,8 @@ typedef struct cc_fs cc_fs;
 
 // Listens on all IPv4 addresses, port 0 = any free port.
 cc_fs *cc_fs_start(int port, char *err, size_t errlen);
+// Listens on 127.0.0.1 only: for what must stay on this Mac (the link relay, which holds a site's cookies).
+cc_fs *cc_fs_start_local(int port, char *err, size_t errlen);
 int cc_fs_port(cc_fs *fs);
 // Registers a file; writes its path ("/<random>/<name>") into url_path.
 int cc_fs_add_file(cc_fs *fs, const char *path, const char *content_type, char *url_path, size_t cap);
@@ -26,6 +28,13 @@ int cc_fs_add_data(cc_fs *fs, const char *name, const void *data, size_t len, co
 typedef int (*cc_fs_ready)(void *ctx, const char *file);
 int cc_fs_add_dir(cc_fs *fs, const char *name, const char *dir, cc_fs_ready ready, void *ctx, char *url_path,
                   size_t cap);
+// Answers "<url_path>/<file>" (file a plain name) itself: handler(ctx, method, file, range header or "", socket)
+// writes the whole response and returns 1 to keep the connection, 0 to close it. Runs outside every lock.
+typedef int (*cc_fs_handler)(void *ctx, const char *method, const char *file, const char *range, int sock);
+int cc_fs_add_handler(cc_fs *fs, const char *name, cc_fs_handler handler, void *ctx, char *url_path, size_t cap);
+// Sends all of a buffer (no SIGPIPE); 0 or -1. For handlers.
+int cc_fs_send(int sock, const void *buf, size_t len);
+
 // 1 when s is a plain file name: 1-128 of [A-Za-z0-9._-], not starting with '.'.
 int cc_fs_plain_name(const char *s);
 

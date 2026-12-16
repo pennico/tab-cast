@@ -89,6 +89,8 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
     m.hasVideo = video != nil;
     m.width = str(video[@"width"]).intValue;
     m.height = str(video[@"height"]).intValue;
+    NSArray *rate = [str(video[@"avg_frame_rate"]) ?: @"" componentsSeparatedByString:@"/"];
+    if (rate.count == 2 && [rate[1] doubleValue] > 0) m.fps = [rate[0] doubleValue] / [rate[1] doubleValue];
 
     // What a Chromecast (2nd gen and up) plays as it is.
     NSMutableArray *why = [NSMutableArray array];
@@ -103,6 +105,7 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
             else if ([profile containsString:@"10"] || [profile containsString:@"4:"]) [why addObject:@"10-bit or 4:2:2 video"];
             if (m.width > 1920 || m.height > 1088) [why addObject:@"video bigger than 1080p"];
             if (level > 42) [why addObject:[NSString stringWithFormat:@"H.264 level %.1f", level / 10.0]];
+            else if (m.fps > 31 && m.height > 720) [why addObject:[NSString stringWithFormat:@"%.0f fps video", m.fps]];
         } else if (!(webm && [vc isEqualToString:@"vp8"])) {
             NSDictionary *names = @{ @"hevc": @"HEVC", @"vp9": @"VP9", @"av1": @"AV1", @"mpeg4": @"MPEG-4", @"mpeg2video": @"MPEG-2",
                                      @"h264": @"H.264", @"msmpeg4v3": @"DivX", @"wmv3": @"WMV", @"vc1": @"VC-1" };
@@ -136,7 +139,8 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
 // ------------------------------------------------------------------------------------------------ conversion
 
 @implementation TCConversion {
-    NSURL *_file;
+    NSArray<NSString *> *_inputs;
+    BOOL _hls;
     TCMediaInfo *_info;
     int _count;               // segments in the film
     NSCondition *_cond;       // guards everything below
@@ -151,12 +155,18 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
 }
 
 + (instancetype)start:(NSURL *)file info:(TCMediaInfo *)info error:(NSString **)error {
+    return [self startInputs:@[ file.path ] hls:NO info:info error:error];
+}
+
++ (instancetype)startInputs:(NSArray<NSString *> *)inputs hls:(BOOL)hls info:(TCMediaInfo *)info error:(NSString **)error {
     if (!TCToolPath(@"ffmpeg")) { *error = @"ffmpeg isn't installed"; return nil; }
-    if (!(info.duration > 0)) { *error = @"The film's length is unknown, so it can't be converted while it plays"; return nil; }
+    if (!inputs.count || inputs.count > 2) { *error = @"Nothing to convert"; return nil; }
     TCConversion *c = [TCConversion new];
-    c->_file = file;
+    c->_inputs = [inputs copy];
+    c->_hls = hls;
     c->_info = info;
-    c->_count = (int)ceil(info.duration / kSeg - 1e-6);
+    c->_live = !(info.duration > 0);
+    c->_count = c->_live ? INT_MAX : (int)ceil(info.duration / kSeg - 1e-6);
     c->_cond = [NSCondition new];
     c->_dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"tabcast-%@", NSUUID.UUID.UUIDString]];
     if (![NSFileManager.defaultManager createDirectoryAtPath:c->_dir withIntermediateDirectories:YES
@@ -165,6 +175,7 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
         return nil;
     }
     // The whole film at once, so the TV knows its length and can seek anywhere.
+    if (!c->_live) {
     NSMutableString *pl = [NSMutableString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n"
                                                              @"#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n", (int)kSeg + 1];
     for (int k = 0; k < c->_count; k++) {
@@ -177,6 +188,7 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
         [c stop];
         return nil;
     }
+    }
     [c->_cond lock];
     c->_wanted = 0;
     [c runFrom:0];
@@ -187,7 +199,8 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
     __weak TCConversion *weak = c;
     dispatch_source_set_event_handler(c->_watch, ^{ [weak watch]; });
     dispatch_resume(c->_watch);
-    NSLog(@"Tab Cast: converting %@ (%@): %d segments", file.lastPathComponent, info.why, c->_count);
+    NSLog(@"Tab Cast: converting %@ (%@): %@", inputs.count == 1 && ![inputs[0] containsString:@"://"] ? inputs[0].lastPathComponent : @"a web video",
+          info.why, c->_live ? @"live" : [NSString stringWithFormat:@"%d segments", c->_count]);
     return c;
 }
 
@@ -202,9 +215,15 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
     _paused = NO;
     double at = k * kSeg;
     NSMutableArray *a = [@[ @"-nostdin", @"-hide_banner", @"-loglevel", @"error" ] mutableCopy];
-    if (_info.hasVideo) [a addObjectsFromArray:@[ @"-hwaccel", @"videotoolbox" ]];
-    if (at > 0) [a addObjectsFromArray:@[ @"-ss", [NSString stringWithFormat:@"%.3f", at] ]];
-    [a addObjectsFromArray:@[ @"-i", _file.path ]];
+    for (NSUInteger i = 0; i < _inputs.count; i++) {
+        if (_info.hasVideo && i == 0) [a addObjectsFromArray:@[ @"-hwaccel", @"videotoolbox" ]];
+        if ([_inputs[i] containsString:@"://"])
+            [a addObjectsFromArray:@[ @"-reconnect", @"1", @"-reconnect_streamed", @"1", @"-reconnect_on_network_error", @"1", @"-rw_timeout", @"30000000" ]];
+        if (_hls) [a addObjectsFromArray:@[ @"-extension_picky", @"0", @"-allowed_extensions", @"ALL" ]];
+        if (at > 0) [a addObjectsFromArray:@[ @"-ss", [NSString stringWithFormat:@"%.3f", at] ]];
+        [a addObjectsFromArray:@[ @"-i", _inputs[i] ]];
+    }
+    NSString *audioFrom = _inputs.count == 2 ? @"1:a:0" : @"0:a:0?";
     if (_info.hasVideo) {
         // ≤1080p, 8-bit 4:2:0, a key frame at every segment start (so the segments fall on the 4 s grid).
         NSMutableArray *vf = [NSMutableArray array];
@@ -212,16 +231,17 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
             [vf addObject:@"scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"];
         [vf addObject:@"format=yuv420p"];
         int bitrate = _info.height > 720 || _info.height == 0 ? 7000000 : 4000000;
-        [a addObjectsFromArray:@[ @"-map", @"0:v:0", @"-vf", [vf componentsJoinedByString:@","], @"-c:v", @"h264_videotoolbox",
+        [a addObjectsFromArray:@[ @"-map", @"0:v:0", @"-vf", [vf componentsJoinedByString:@","], @"-fpsmax", @"30", @"-c:v", @"h264_videotoolbox", @"-a53cc", @"0",
                                   @"-profile:v", @"high", @"-b:v", [NSString stringWithFormat:@"%d", bitrate],
                                   @"-force_key_frames", [NSString stringWithFormat:@"expr:gte(t,n_forced*%g)", kSeg] ]];
     }
-    [a addObjectsFromArray:@[ @"-map", @"0:a:0?", @"-c:a", @"aac", @"-b:a", @"192k", @"-ac", @"2", @"-ar", @"48000",
+    [a addObjectsFromArray:@[ @"-map", audioFrom, @"-c:a", @"aac", @"-b:a", @"192k", @"-ac", @"2", @"-ar", @"48000",
                               @"-sn", @"-dn", @"-output_ts_offset", [NSString stringWithFormat:@"%.3f", at],
-                              @"-f", @"hls", @"-hls_time", [NSString stringWithFormat:@"%g", kSeg], @"-hls_list_size", @"0",
-                              @"-hls_flags", @"temp_file", @"-hls_segment_type", @"mpegts", @"-start_number", [NSString stringWithFormat:@"%d", k],
+                              @"-f", @"hls", @"-hls_time", [NSString stringWithFormat:@"%g", kSeg],
+                              @"-hls_list_size", _live ? @"8" : @"0", @"-hls_flags", _live ? @"temp_file+delete_segments" : @"temp_file",
+                              @"-hls_segment_type", @"mpegts", @"-start_number", [NSString stringWithFormat:@"%d", k],
                               @"-hls_segment_filename", [_dir stringByAppendingPathComponent:@"seg%05d.ts"],
-                              [_dir stringByAppendingPathComponent:@"ffmpeg.m3u8"] ]];
+                              [_dir stringByAppendingPathComponent:_live ? @"index.m3u8" : @"ffmpeg.m3u8"] ]];
     NSTask *t = [NSTask new];
     t.executableURL = [NSURL fileURLWithPath:TCToolPath(@"ffmpeg")];
     t.arguments = a;
@@ -271,6 +291,7 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
 - (void)watch {
     [_cond lock];
     if (_stopped) { [_cond unlock]; return; }
+    if (_live) { [_cond broadcast]; [_cond unlock]; return; }
     while (_produced + 1 < _count && [self have:_produced + 1]) _produced++;
     if (_task) {
         if (!_paused && _produced > _wanted + kAhead) { kill(_task.processIdentifier, SIGSTOP); _paused = YES; }
@@ -283,6 +304,7 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
 }
 
 - (int)ready:(const char *)file {
+    if (_live) return [self readyLive:file];
     if (!strcmp(file, "index.m3u8")) return 0;
     int k = -1;
     char tail[8] = "";
@@ -308,6 +330,22 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
     return ok ? 0 : -1;
 }
 
+/** A live stream: ffmpeg's own playlist and segments, once they are there. */
+- (int)readyLive:(const char *)file {
+    int k;
+    char tail[8] = "";
+    BOOL list = !strcmp(file, "index.m3u8");
+    if (!list && (sscanf(file, "seg%5d.%3s", &k, tail) != 2 || strcmp(tail, "ts"))) return -1;
+    NSString *path = [_dir stringByAppendingPathComponent:@(file)];
+    [_cond lock];
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:45];
+    while (![NSFileManager.defaultManager fileExistsAtPath:path] && !_stopped && !_failure && [until timeIntervalSinceNow] > 0)
+        [_cond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
+    BOOL ok = [NSFileManager.defaultManager fileExistsAtPath:path];
+    [_cond unlock];
+    return ok ? 0 : -1;
+}
+
 - (NSString *)failure {
     [_cond lock];
     NSString *f = _failure;
@@ -329,14 +367,24 @@ static NSString *str(id x) { return [x isKindOfClass:NSString.class] ? x : [x is
 
 @end
 
-void TCExtractSubtitle(NSURL *film, int streamIndex, void (^done)(NSString *vttPath)) {
+static void extract(NSArray *input, NSString *map, void (^done)(NSString *vttPath)) {
     NSString *ffmpeg = TCToolPath(@"ffmpeg");
     if (!ffmpeg) { done(nil); return; }
     NSString *out = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"tabcast-sub-%@.vtt", NSUUID.UUID.UUIDString]];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSData *r = run(ffmpeg, @[ @"-nostdin", @"-v", @"error", @"-i", film.path, @"-map", [NSString stringWithFormat:@"0:%d", streamIndex],
-                                   @"-f", @"webvtt", @"-y", out ], 300);
+        NSMutableArray *a = [@[ @"-nostdin", @"-v", @"error" ] mutableCopy];
+        [a addObjectsFromArray:input];
+        [a addObjectsFromArray:@[ @"-map", map, @"-f", @"webvtt", @"-y", out ]];
+        NSData *r = run(ffmpeg, a, 300);
         BOOL ok = r && [NSFileManager.defaultManager fileExistsAtPath:out];
         dispatch_async(dispatch_get_main_queue(), ^{ done(ok ? out : nil); });
     });
+}
+
+void TCExtractSubtitle(NSURL *film, int streamIndex, void (^done)(NSString *vttPath)) {
+    extract(@[ @"-i", film.path ], [NSString stringWithFormat:@"0:%d", streamIndex], done);
+}
+
+void TCExtractSubtitleFrom(NSString *input, BOOL hls, void (^done)(NSString *vttPath)) {
+    extract(hls ? @[ @"-extension_picky", @"0", @"-allowed_extensions", @"ALL", @"-i", input ] : @[ @"-i", input ], @"0:s:0", done);
 }

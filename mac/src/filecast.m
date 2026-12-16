@@ -2,6 +2,7 @@
 // Tab Cast for Mac: Cast a File (see filecast.h).
 
 #import "filecast.h"
+#import "relay.h"
 #include "cc_fileserve.h"
 #include "cc_subs.h"
 
@@ -67,6 +68,8 @@ static int conversionReady(void *ctx, const char *file) { return [(__bridge TCCo
     TCCastLink *_link;
     cc_fs *_fs;
     TCConversion *_conv;
+    TCRelay *_relay;
+    NSDictionary *_webHeaders;
     NSString *_type, *_url, *_subUrl, *_subType, *_subLang;
 }
 
@@ -131,6 +134,52 @@ static int conversionReady(void *ctx, const char *file) { return [(__bridge TCCo
     return c;
 }
 
++ (instancetype)playWeb:(TCWebVideo *)v on:(TCCastLink *)link error:(NSString **)error {
+    NSString *ip = link.localAddress, *why = nil;
+    if (!ip) { *error = @"This Mac's address on the Wi-Fi is unknown"; return nil; }
+    TCFileCast *c = [TCFileCast new];
+    c->_link = link;
+    c->_web = YES;
+    c->_title = v.title;
+    c->_type = @"application/x-mpegURL";
+    c->_subtitleChoices = @[];
+    c->_innerSubtitles = v.subtitles;
+    c->_relay = [TCRelay start:&why];
+    if (!c->_relay) { *error = why; return nil; }
+    NSMutableArray *inputs = [NSMutableArray array];
+    for (NSDictionary *f in v.formats) {
+        NSURL *u = [NSURL URLWithString:f[@"url"]];
+        if (!u) { [c abandon]; *error = @"yt-dlp gave an address that isn't one"; return nil; }
+        [inputs addObject:[c->_relay localFor:u headers:f[@"http_headers"] cookies:f[@"cookies"] chunk:[f[@"chunk"] longLongValue]
+                                         hls:[f[@"protocol"] containsString:@"m3u8"]]];
+    }
+    // Subtitles get only the plain browser headers (they may come from another host).
+    NSMutableDictionary *plain = [NSMutableDictionary dictionary];
+    NSDictionary *h0 = v.formats[0][@"http_headers"];
+    for (NSString *k in h0)
+        if ([@[ @"user-agent", @"accept-language", @"referer", @"origin" ] containsObject:k.lowercaseString]) plain[k] = h0[k];
+    c->_webHeaders = plain;
+    char err[200], path[512];
+    cc_fs_log = logRequest;
+    c->_fs = cc_fs_start(0, err, sizeof err);
+    if (!c->_fs) { [c abandon]; *error = [NSString stringWithFormat:@"Can't serve the video (%s)", err]; return nil; }
+    c->_conv = [TCConversion startInputs:inputs hls:v.hls info:v.info error:&why];
+    if (!c->_conv) { [c abandon]; *error = why; return nil; }
+    c->_converting = YES;
+    c->_convertWhy = v.info.why;
+    c->_live = c->_conv.live;
+    if (cc_fs_add_dir(c->_fs, "video", c->_conv.dir.fileSystemRepresentation, conversionReady, (__bridge void *)c->_conv, path, sizeof path) != 0) {
+        [c abandon];
+        *error = @"Can't serve the converted video";
+        return nil;
+    }
+    c->_url = [NSString stringWithFormat:@"http://%@:%d%s/index.m3u8", ip, cc_fs_port(c->_fs), path];
+    if (![c loadAt:0 error:error]) { [c abandon]; return nil; }
+    NSLog(@"Tab Cast: playing a web video (%@, %lu stream(s)%@) on %@", c->_live ? @"live" : TCClock(v.info.duration),
+          (unsigned long)v.formats.count, v.hls ? @", HLS" : @"", link.device.name);
+    return c;
+}
+
 - (BOOL)serveSubtitles:(NSURL *)file error:(NSString **)error {
     NSData *raw = [NSData dataWithContentsOfURL:file options:NSDataReadingMappedIfSafe error:NULL];
     if (!raw) { *error = @"can't read it"; return NO; }
@@ -157,6 +206,7 @@ static int conversionReady(void *ctx, const char *file) { return [(__bridge TCCo
         .url = _url.UTF8String, .content_type = _type.UTF8String, .title = _title.UTF8String, .start = start,
         .subtitle_url = _subUrl.UTF8String, .subtitle_type = _subType.UTF8String, .subtitle_lang = _subLang.UTF8String,
         .hls_segment_format = _conv ? "ts" : NULL, .hls_video_segment_format = _conv ? "mpeg2_ts" : NULL,
+        .live = _conv.live,
     };
     return [_link load:&l error:error];
 }
@@ -168,6 +218,7 @@ static int conversionReady(void *ctx, const char *file) { return [(__bridge TCCo
     NSString *f = _conv.failure;
     if (f) return [@"Conversion failed: " stringByAppendingString:f];
     NSString *line = n.duration <= 0 ? state : [NSString stringWithFormat:@"%@ · %@ / %@", state, TCClock(n.position), TCClock(n.duration)];
+    if (_live) return [@"Live · converted on this Mac · " stringByAppendingString:state];
     return _conv ? [@"Converted on this Mac · " stringByAppendingString:line] : line;
 }
 
@@ -201,6 +252,42 @@ static int conversionReady(void *ctx, const char *file) { return [(__bridge TCCo
 
 - (void)useInnerSubtitle:(TCInnerSubtitle *)s done:(void (^)(NSString *error))done {
     __weak TCFileCast *weak = self;
+    if (s.url && s.hls) {
+        NSURL *u = [NSURL URLWithString:s.url];
+        NSString *local = u ? [_relay localFor:u headers:_webHeaders cookies:nil chunk:0 hls:YES] : nil;
+        if (!local) { done(@"The page's subtitles have no usable address"); return; }
+        TCExtractSubtitleFrom(local, YES, ^(NSString *vtt) {
+            TCFileCast *me = weak;
+            if (!me) return;
+            if (!vtt) { done(@"ffmpeg couldn't read the page's subtitles"); return; }
+            NSString *err = nil;
+            BOOL ok = [me useSubtitles:[NSURL fileURLWithPath:vtt] error:&err];
+            [NSFileManager.defaultManager removeItemAtPath:vtt error:NULL];
+            if (ok) me->_innerSubtitle = s;
+            done(ok ? nil : err);
+        });
+        return;
+    }
+    if (s.url) {
+        NSURL *u = [NSURL URLWithString:s.url];
+        NSString *local = u ? [_relay localFor:u headers:_webHeaders cookies:nil] : nil;
+        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"tabcast-sub-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        NSString *name = [NSString stringWithFormat:@"subtitles.%@.%@", s.lang.length ? s.lang : @"und", s.ext ?: @"vtt"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *d = local ? [NSData dataWithContentsOfURL:[NSURL URLWithString:local]] : nil;
+            NSString *file = [dir stringByAppendingPathComponent:name];
+            BOOL ok = d.length && [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL] &&
+                      [d writeToFile:file atomically:NO];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                TCFileCast *me = weak;
+                NSString *err = ok ? nil : @"The page's subtitles couldn't be fetched";
+                if (me && ok && [me useSubtitles:[NSURL fileURLWithPath:file] error:&err]) me->_innerSubtitle = s;
+                [NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+                if (me) done(err);
+            });
+        });
+        return;
+    }
     TCExtractSubtitle(_file, s.index, ^(NSString *vtt) {
         TCFileCast *me = weak;
         if (!me) return;
@@ -224,6 +311,8 @@ static int conversionReady(void *ctx, const char *file) { return [(__bridge TCCo
     [_conv stop]; // first: a request waiting for a segment returns
     if (_fs) { cc_fs_stop(_fs); _fs = NULL; }
     _conv = nil;
+    [_relay stop]; // after ffmpeg, which reads through it
+    _relay = nil;
 }
 
 - (void)dealloc { [self abandon]; }

@@ -10,8 +10,8 @@ CFLAGS  = -O2 -Wall -Wextra -fobjc-arc $(ARCH) -Isrc -Icastcore
 LIBS    = -framework Foundation -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox \
           -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreAudio \
           -framework ApplicationServices -framework IOKit -framework Security -framework AudioToolbox -framework Network
-SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/convert.m src/link.c src/sendq.c
-HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h src/chromecast.h src/filecast.h src/convert.h castcore/*.h
+SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/convert.m src/relay.m src/weblink.m src/link.c src/sendq.c
+HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h src/chromecast.h src/filecast.h src/convert.h src/relay.h src/weblink.h castcore/*.h
 # castcore: the Chromecast sender in plain C (castcore/README.md), built on its own (no ARC, its own warnings).
 CORE    = castcore/cc_json.c castcore/cc_proto.c castcore/cc_chan.c castcore/cc_discover.c castcore/cc_dev.c \
           castcore/cc_rtp.c castcore/cc_stream.c castcore/cc_fileserve.c castcore/cc_subs.c castcore/cc_avenc.c
@@ -48,6 +48,8 @@ test:
 	@mkdir -p build
 	$(CC) -O1 -g -Wall -Wextra -fsanitize=address,undefined -o build/test_sendq tests/test_sendq.c src/sendq.c
 	./build/test_sendq
+	$(CC) -O1 -g -Wall -Wextra -fobjc-arc -fsanitize=address,undefined -o build/test_relay tests/test_relay.m src/relay.m build/core/cc_fileserve.o -Icastcore -framework Foundation
+	./build/test_relay
 	$(MAKE) -C castcore test
 
 install: build/app.stamp

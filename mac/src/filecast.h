@@ -7,11 +7,16 @@
 #import <Foundation/Foundation.h>
 #import "chromecast.h"
 #import "convert.h"
+#import "weblink.h"
 
 @interface TCFileCast : NSObject
 
 /** Plays file on the Chromecast (blocking, a few seconds). subtitles: a file, or nil for none. nil with a plain reason. */
 + (instancetype)play:(NSURL *)file on:(TCCastLink *)link subtitles:(NSURL *)subtitles error:(NSString **)error;
+/** A web page's video (yt-dlp found it): converted live on this Mac, read through the relay. */
++ (instancetype)playWeb:(TCWebVideo *)video on:(TCCastLink *)link error:(NSString **)error;
+/** A web video: no sidecar files, and Go To only when it isn't live. */
+@property(nonatomic, readonly) BOOL web, live;
 
 @property(nonatomic, readonly) NSString *title;
 @property(nonatomic, readonly) NSURL *file, *subtitleFile;

@@ -17,12 +17,15 @@ NSString *TCToolPath(NSString *name);
 @interface TCInnerSubtitle : NSObject
 @property(nonatomic) int index;                   // the stream's index in the file
 @property(nonatomic, copy) NSString *label;       // "English", "English (Forced)", "Track 3"
+@property(nonatomic, copy) NSString *url, *ext, *lang; // subtitles of a web video (yt-dlp), instead of a stream index
+@property(nonatomic) BOOL hls;                    // ... given as an HLS playlist of WebVTT pieces
 @end
 
 @interface TCMediaInfo : NSObject
 @property(nonatomic) double duration;
 @property(nonatomic) BOOL hasVideo;
 @property(nonatomic) int width, height;
+@property(nonatomic) double fps;
 /** Plays on a Chromecast as it is: with this content type. */
 @property(nonatomic) BOOL direct;
 @property(nonatomic, copy) NSString *directType;
@@ -36,6 +39,11 @@ NSString *TCToolPath(NSString *name);
 @interface TCConversion : NSObject
 /** Makes the work folder and the playlist and starts ffmpeg at the beginning. nil with a plain reason. */
 + (instancetype)start:(NSURL *)file info:(TCMediaInfo *)info error:(NSString **)error;
+/** The same from one or two inputs (files or URLs; with two, the picture comes from the first and the sound from the
+ *  second). hls: the inputs are HLS playlists. With no duration (a live stream) the playlist is ffmpeg's own, a
+ *  moving window, and there is no seeking. */
++ (instancetype)startInputs:(NSArray<NSString *> *)inputs hls:(BOOL)hls info:(TCMediaInfo *)info error:(NSString **)error;
+@property(nonatomic, readonly) BOOL live;
 /** The folder the file server serves (index.m3u8 and the segments). */
 @property(nonatomic, readonly) NSString *dir;
 /** For cc_fs_add_dir: blocks until file is made (0) or it can't be (-1). Any thread. */
@@ -48,3 +56,5 @@ NSString *TCToolPath(NSString *name);
 
 /** Writes a subtitle stream of a film as WebVTT (ffmpeg, in the background); done(path or nil) on the main thread. */
 void TCExtractSubtitle(NSURL *film, int streamIndex, void (^done)(NSString *vttPath));
+/** The same from any input ffmpeg reads (an HLS subtitle playlist through the relay: hls), its first subtitle stream. */
+void TCExtractSubtitleFrom(NSString *input, BOOL hls, void (^done)(NSString *vttPath));

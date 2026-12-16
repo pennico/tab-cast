@@ -12,6 +12,15 @@
     <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key><dict><key>default</key><string>Send to the TV with Tab Cast</string></dict>
+            <key>NSMessage</key><string>sendLinkService</string>
+            <key>NSSendTypes</key><array><string>public.url</string><string>public.utf8-plain-text</string></array>
+            <key>NSRequiredContext</key><dict/>
+        </dict>
+    </array>
     <key>NSHumanReadableCopyright</key><string>GPL-3.0-or-later</string>
     <key>NSScreenCaptureUsageDescription</key><string>Tab Cast sends the window or screen you choose to the TV.</string>
     <key>NSAudioCaptureUsageDescription</key><string>Tab Cast sends the sound of what you cast to the TV and mutes it on this Mac.</string>

@@ -32,6 +32,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     TCFileCast *_file;          // a film playing on the Chromecast
     NSString *_status;          // the last status line while casting, or a note
     NSArray<SCWindow *> *_windows;
+    BOOL _resolving;            // yt-dlp is looking at a link
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -50,8 +51,12 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     _item.menu = m;
     // For tests and support: `open -n "Tab Cast.app" --args -castOnLaunch screen` (or second, or a file's full path)
     // casts to the chosen TV after a few seconds, without the menu. Not remembered.
+    NSApp.servicesProvider = self;
+    NSUpdateDynamicServices();
     NSString *auto_ = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"castOnLaunch"];
-    if ([auto_ hasPrefix:@"/"])
+    if ([auto_ hasPrefix:@"http://"] || [auto_ hasPrefix:@"https://"])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self sendLink:auto_ title:nil]; });
+    else if ([auto_ hasPrefix:@"/"])
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self playFile:[NSURL fileURLWithPath:auto_]]; });
     else if ([auto_ isEqualToString:@"screen"] || [auto_ isEqualToString:@"second"])
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -151,14 +156,18 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     }
     [m addItem:NSMenuItem.separatorItem];
 
-    if (!cast) {
+    {
+        // A Tab Cast TV opens the page itself; a Chromecast gets the page's video (yt-dlp, converted on this Mac).
         NSString *why = nil;
         NSDictionary *tab = TCFrontTab(&why);
         NSMenuItem *send = [self add:m title:@"Send This Tab to the TV" action:@selector(sendTab:)];
         send.representedObject = tab;
-        send.enabled = tab != nil;
+        send.enabled = tab != nil && !_resolving;
         [self note:m text:tab ? [NSString stringWithFormat:@"   %@ — %@", tab[@"browser"], [self shorten:tab[@"title"] ?: tab[@"url"]]]
                               : [NSString stringWithFormat:@"   %@", why]];
+        NSMenuItem *link = [self add:m title:@"Send a Link…" action:@selector(sendALink:)];
+        link.enabled = !_resolving;
+        if (_resolving) [self note:m text:@"   Looking for the video on the page…"];
         [m addItem:NSMenuItem.separatorItem];
     }
 
@@ -169,7 +178,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
         [self add:m title:_file.paused ? @"Play" : @"Pause" action:@selector(filePlayPause:)];
         [self add:m title:@"Back 10 Seconds" action:@selector(fileBack:)];
         [self add:m title:@"Forward 30 Seconds" action:@selector(fileForward:)];
-        [self add:m title:@"Go To…" action:@selector(fileGoTo:)];
+        if (!_file.live) [self add:m title:@"Go To…" action:@selector(fileGoTo:)];
         NSMenuItem *subs = [self add:m title:@"Subtitles" action:nil];
         subs.submenu = [NSMenu new];
         NSMenuItem *off = [self add:subs.submenu title:@"None" action:@selector(fileSubtitles:)];
@@ -177,7 +186,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
         NSMutableArray *choices = [_file.subtitleChoices mutableCopy];
         if (_file.subtitleFile && !_file.innerSubtitle && ![choices containsObject:_file.subtitleFile]) [choices addObject:_file.subtitleFile];
         for (TCInnerSubtitle *t in _file.innerSubtitles) {
-            NSMutableString *label = [NSMutableString stringWithFormat:@"%@ (in the film)", t.label];
+            NSMutableString *label = [NSMutableString stringWithFormat:t.url ? @"%@ (from the page)" : @"%@ (in the film)", t.label];
             NSMenuItem *x = [self add:subs.submenu title:label action:@selector(fileInnerSubtitles:)];
             x.representedObject = t;
             x.state = t == _file.innerSubtitle ? NSControlStateValueOn : NSControlStateValueOff;
@@ -335,14 +344,42 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
 
 - (void)sendTab:(NSMenuItem *)i {
     NSDictionary *tab = i.representedObject;
-    if (!tab) return;
+    if (tab) [self sendLink:tab[@"url"] title:tab[@"title"]];
+}
+
+- (void)sendALink:(id)s {
+    (void)s;
+    NSString *clip = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+    clip = [clip stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    BOOL isLink = [clip hasPrefix:@"https://"] || [clip hasPrefix:@"http://"];
+    NSString *t = [self ask:@"Send a Link to the TV"
+                       text:[self onCast] ? @"A web page with a video (yt-dlp finds it and this Mac converts it for the Chromecast), or a video's own address."
+                                          : @"A web page for the TV to open."
+                      value:isLink && clip.length < 4000 ? clip : @""];
+    t = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (t.length) [self sendLink:t title:nil];
+}
+
+/** The Services menu's "Send to the TV with Tab Cast" (a selected link or address). */
+- (void)sendLinkService:(NSPasteboard *)pb userData:(NSString *)data error:(NSString **)error {
+    (void)data;
+    NSURL *u = [NSURL URLFromPasteboard:pb];
+    NSString *t = u.absoluteString ?: [[pb stringForType:NSPasteboardTypeString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!([t hasPrefix:@"https://"] || [t hasPrefix:@"http://"])) { if (error) *error = @"Not a web address"; return; }
+    if (![self haveTv]) { [self alert:@"No TV yet" text:@"Choose the TV in Tab Cast's menu first."]; return; }
+    [self sendLink:t title:nil];
+}
+
+- (void)sendLink:(NSString *)url title:(NSString *)title {
+    if ([self onCast]) { [self sendWeb:url]; return; }
     if (_engine.casting) [self stopCast:nil];
     TcLink *l = [self connect];
     if (!l) return;
-    NSString *kv = [NSString stringWithFormat:@"url=%@\ntitle=%@", tab[@"url"],
-                    [tab[@"title"] stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+    title = title.length ? title : url;
+    NSString *kv = [NSString stringWithFormat:@"url=%@\ntitle=%@", [url stringByReplacingOccurrencesOfString:@"\n" withString:@""],
+                    [title stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
     tc_send_kv(l, 10 /* OPEN */, kv.UTF8String);
-    _status = [NSString stringWithFormat:@"Sent to the TV: %@ (pause it on the Mac)", [self shorten:tab[@"title"]]];
+    _status = [NSString stringWithFormat:@"Sent to the TV: %@ (pause it on the Mac)", [self shorten:title]];
     // Give the TV back to the tablet: the page plays on without this link.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (!self->_engine.casting) [self closeLink]; });
 }
@@ -372,8 +409,14 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     NSString *title = _file.title;
     // FINISHED long before the end: the Chromecast gave up fetching the film (macOS's firewall question unanswered, or
     // the Mac unreachable from the TV's network).
-    BOOL early = now.duration <= 0 || now.position < now.duration - 10;
-    if (!strcmp(now.idle, "FINISHED") && early)
+    BOOL early = !_file.live && (now.duration <= 0 || now.position < now.duration - 10);
+    NSString *failed = _file.conversionFailure;
+    if (failed && (!strcmp(now.idle, "FINISHED") || !strcmp(now.idle, "ERROR")))
+        [self fileEnded:nil alert:[NSString stringWithFormat:@"Converting \"%@\" failed: %@", title, failed]];
+    else if (!strcmp(now.idle, "FINISHED") && early && _file.web)
+        [self fileEnded:nil alert:[NSString stringWithFormat:@"The Chromecast stopped \"%@\" at %@: this Mac couldn't keep the video coming "
+                                                              @"(the site stopped sending it, or the Mac is too far from the Wi-Fi).", title, TCClock(now.position)]];
+    else if (!strcmp(now.idle, "FINISHED") && early)
         [self fileEnded:nil alert:[NSString stringWithFormat:@"The Chromecast stopped \"%@\" at %@: it couldn't fetch the film from this Mac. "
                                                               @"If macOS asked whether Tab Cast may accept incoming connections, allow it, then try again.",
                                                               title, TCClock(now.position)]];
@@ -444,6 +487,30 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     p.prompt = @"Play on the TV";
     if ([p runModal] != NSModalResponseOK || !p.URL) return;
     [self playFile:p.URL];
+}
+
+/** A web page's video on the Chromecast: yt-dlp finds it, the Mac converts it live. */
+- (void)sendWeb:(NSString *)link {
+    if (_resolving) return;
+    _resolving = YES;
+    _status = nil;
+    __weak TCApp *weak = self;
+    [TCWebVideo resolve:link done:^(TCWebVideo *v, NSString *why) {
+        TCApp *me = weak;
+        if (!me) return;
+        me->_resolving = NO;
+        if (!v) { [me alert:@"Can't send the link" text:why]; return; }
+        if (me->_engine.casting || me->_file) [me stopCast:nil];
+        TCCastLink *c = [me connectCast];
+        if (!c) return;
+        NSString *err = nil;
+        TCFileCast *f = [TCFileCast playWeb:v on:c error:&err];
+        if (!f) { [me closeCast]; [me alert:@"Can't play the video" text:err]; return; }
+        me->_file = f;
+        me->_status = nil;
+        TCStayAwake(YES, NO); // the Mac converts it: it must not sleep, its screen may
+        [me setIcon:YES];
+    }];
 }
 
 - (void)playFile:(NSURL *)url {
