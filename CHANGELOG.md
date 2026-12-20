@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.1 (unreleased, Tab Cast for Mac): updates itself
+## 0.7.1 (2026-12-20, Tab Cast for Mac): updates itself
 
 Tab Cast for Mac only.
 
