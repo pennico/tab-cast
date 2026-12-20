@@ -41,5 +41,8 @@ on Apple silicon and Intel Macs with macOS 13 or later.
 
 6. Stop: TV icon › Stop Casting (or Stop Playing).
 
+7. Updates: Tab Cast looks for a new version once a day; then the menu starts with "Update to Tab Cast …".
+   TV icon › Check for Updates… looks now. Install and Restart replaces the app and opens it again (from 0.7.1).
+
 The game's sound plays on the TV and the Mac stays silent while it does (macOS 14.2 or later; on older macOS the Mac
 plays it too: turn the Mac's volume down).

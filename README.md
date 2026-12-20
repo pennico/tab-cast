@@ -11,7 +11,8 @@ Two apps that work together:
 
 **Tab Cast for Mac** (menu bar app, macOS 13+) sends a window, the screen or a second screen of a Mac to Tab Cast
 TV, and since 0.7.0 also plays to a **Chromecast without Google TV** (a window or the screen, files and web links): see
-"Tab Cast for Mac and Chromecasts without Google TV".
+"Tab Cast for Mac and Chromecasts without Google TV". From 0.7.1 it updates itself from this repository's releases
+(TV icon › Check for Updates…, and once a day).
 
 Open a page in Tab Cast, start the video, tap **Cast**. Or, in any browser, **Share → Cast to TV**. Videos on the
 tablet: **Cast a file**, or Share → Cast to TV from VLC, Files, Gallery. Anything else: **Mirror screen**.
@@ -316,6 +317,14 @@ Limits:
   streams play without seeking.
 - macOS asks once whether Tab Cast may **accept incoming connections**: allow it, or the Chromecast can't fetch the
   film (Tab Cast says so when that happens).
+
+**Updates (0.7.1).** Tab Cast for Mac asks GitHub's API for this repository's releases once a day (and on Check for
+Updates…). The newest `tab-cast-mac-<version>.zip` in a published release (not a draft or pre-release) that also has
+a `SHA256SUMS` is the update (`mac/src/update.m`). Before it replaces the app, the zip must match its line in
+`SHA256SUMS`, and the unzipped app must have the same bundle id and version as the release says and meet the running
+app's own designated requirement (the same signing certificate), so macOS keeps its permissions. A copy signed ad hoc
+can't make that check and only opens the release page. Nothing else is sent: the requests carry only
+`User-Agent: TabCast-Mac/<version>`.
 
 ## Web remote and pairing (0.3.0)
 

@@ -12,6 +12,7 @@
 #import "check.h"
 #import "chromecast.h"
 #import "filecast.h"
+#import "update.h"
 #import <MediaPlayer/MediaPlayer.h>
 #include "link.h"
 
@@ -34,6 +35,8 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     NSString *_status;          // the last status line while casting, or a note
     NSArray<SCWindow *> *_windows;
     BOOL _resolving;            // yt-dlp is looking at a link
+    TCUpdater *_updater;        // updates from the GitHub releases (update.m)
+    BOOL _updating;             // an update is downloading
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -54,6 +57,18 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     // casts to the chosen TV after a few seconds, without the menu. Not remembered.
     NSApp.servicesProvider = self;
     NSUpdateDynamicServices();
+    _updater = [TCUpdater new];
+    [_updater startDailyChecks];
+    // For tests: `-updateOnLaunch check` logs what a check finds; `-updateOnLaunch install` also installs it without
+    // asking (the same checks as from the menu) and restarts. Not remembered.
+    NSString *upd = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"updateOnLaunch"];
+    if ([upd isEqualToString:@"check"] || [upd isEqualToString:@"install"])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [self->_updater checkNow:^(TCUpdate *u, NSString *e) {
+                NSLog(@"update check: %@", e ?: u ? [NSString stringWithFormat:@"%@ at %@", u.version, u.zip] : @"up to date");
+                if (u && [upd isEqualToString:@"install"]) [self installUpdate:u];
+            }];
+        });
     NSString *auto_ = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"castOnLaunch"];
     if ([auto_ hasPrefix:@"http://"] || [auto_ hasPrefix:@"https://"])
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self sendLink:auto_ title:nil]; });
@@ -142,6 +157,9 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
 - (void)menuNeedsUpdate:(NSMenu *)m {
     [m removeAllItems];
     [_finder refreshIfOlderThan:20]; // for the next time the menu opens
+    if (_updating) [self note:m text:@"Downloading the update…"];
+    else if (_updater.available) [self add:m title:[NSString stringWithFormat:@"Update to Tab Cast %@…", _updater.available.version] action:@selector(offerUpdate:)];
+    if (_updating || _updater.available) [m addItem:NSMenuItem.separatorItem];
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSString *host = [d stringForKey:kHost];
     BOOL cast = [self onCast];
@@ -152,6 +170,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     if (![self haveTv]) {
         [m addItem:NSMenuItem.separatorItem];
         [self add:m title:@"Check This Mac for Casting…" action:@selector(checkMac:)];
+        [self add:m title:@"Check for Updates…" action:@selector(checkForUpdates:)].enabled = !_updating;
         [self add:m title:@"Quit Tab Cast" action:@selector(quit:)];
         return;
     }
@@ -241,6 +260,7 @@ static NSString *const kTarget = @"target", *const kCastId = @"castId", *const k
     [m addItem:NSMenuItem.separatorItem];
     NSMenuItem *check = [self add:m title:@"Check This Mac for Casting…" action:@selector(checkMac:)];
     check.enabled = !_engine.casting && !_file; // the test uses the video encoder
+    [self add:m title:@"Check for Updates…" action:@selector(checkForUpdates:)].enabled = !_updating;
     [self add:m title:@"Quit Tab Cast" action:@selector(quit:)];
 }
 
@@ -762,6 +782,65 @@ static void onLinkMessage(int type, int flags, const uint8_t *p, uint32_t len, v
     [self alert:@"This Mac's check is in Downloads"
            text:[[main componentsJoinedByString:@"\n"] stringByAppendingString:@"\n\nSend the file in Downloads (\"Tab Cast Mac check …\") if someone asked for it."]];
     [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
+}
+
+// ---------------------------------------------------------------------------- updates (update.m)
+
+- (void)checkForUpdates:(id)s {
+    (void)s;
+    [_updater checkNow:^(TCUpdate *u, NSString *e) {
+        if (e) [self alert:@"Tab Cast couldn't check for updates" text:e];
+        else if (u) [self offerUpdate:nil];
+        else [self alert:@"Tab Cast is up to date"
+                    text:[NSString stringWithFormat:@"Version %@ is the newest.", NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]]];
+    }];
+}
+
+/** The release text, short and without Markdown's stars and link targets, for the alert. */
+- (NSString *)plainNotes:(NSString *)md {
+    NSString *s = [md stringByReplacingOccurrencesOfString:@"**" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"\\[([^\\]]*)\\]\\([^)]*\\)" withString:@"$1" options:NSRegularExpressionSearch range:NSMakeRange(0, s.length)];
+    s = [s stringByReplacingOccurrencesOfString:@"`" withString:@""];
+    s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return s.length > 700 ? [[s substringToIndex:699] stringByAppendingString:@"…"] : s;
+}
+
+- (void)offerUpdate:(id)s {
+    (void)s;
+    TCUpdate *u = _updater.available;
+    if (!u || _updating) return;
+    NSString *why = [_updater whyCantInstall];
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:@"Tab Cast %@ is available", u.version];
+    NSMutableString *t = [NSMutableString stringWithFormat:@"You have %@.", NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]];
+    if (u.notes.length) [t appendFormat:@"\n\n%@", [self plainNotes:u.notes]];
+    if (why) [t appendFormat:@"\n\n%@", why];
+    else if (_engine.casting || _file) [t appendString:@"\n\nInstalling stops what is casting now."];
+    a.informativeText = t;
+    if (!why) [a addButtonWithTitle:@"Install and Restart"];
+    [a addButtonWithTitle:@"Release Page"];
+    [a addButtonWithTitle:@"Later"];
+    NSModalResponse r = [a runModal];
+    if (!why && r == NSAlertFirstButtonReturn) [self installUpdate:u];
+    else if (r == (why ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn) && u.page) [NSWorkspace.sharedWorkspace openURL:u.page];
+}
+
+- (void)installUpdate:(TCUpdate *)u {
+    if (_updating) return;
+    _updating = YES;
+    [_updater install:u done:^(NSString *e) {
+        self->_updating = NO;
+        if (e) {
+            NSLog(@"update failed: %@", e);
+            [self alert:[NSString stringWithFormat:@"Tab Cast %@ was not installed", u.version] text:e];
+            return;
+        }
+        NSLog(@"update: %@ in place, restarting", u.version);
+        [self stopCast:nil];
+        [self->_updater relaunchAfterExit];
+        [NSApp terminate:nil];
+    }];
 }
 
 - (void)quit:(id)s { (void)s; [self stopCast:nil]; [NSApp terminate:nil]; }

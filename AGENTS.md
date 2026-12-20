@@ -75,7 +75,9 @@ THIRD_PARTY.md. Run it before a release that should ship newer lists; `RealLists
 ## Modules
 `app` (tablet), `tv` (Tab Cast TV, the browser on the TV), `shared` (catching code + assets both use), `link` (tablet
 <-> TV connection, pure JVM), `probe` (mirroring probe; only in the build with `-Pprobe`, e.g. `tools/build.sh
---probe`), `native` (C), `mac` (Tab Cast for Mac, its own make build and version). A release ships the **pair**
+--probe`), `native` (C), `mac` (Tab Cast for Mac, its own make build and version; a Mac release = a published GitHub release
+with the three files of `make -C mac dist`: the updater in `mac/src/update.m` looks for `tab-cast-mac-<version>.zip`
+plus its `SHA256SUMS` line, signed with the same certificate as before). A release ships the **pair**
 (`tools/build.sh --pair`): tablet and TV versions move together. The link protocol must stay compatible one version
 back (the TV may update before the tablet): new message types are ignored by the old side, new kv keys are optional
 (e.g. 0.3.3's CMD `id` / `ACK`, HELLO_ACK `acks`, 0.6.1's HELLO_ACK `code`). Since 0.6.1 an unpaired device gets a

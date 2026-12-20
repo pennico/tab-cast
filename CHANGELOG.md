@@ -1,6 +1,19 @@
 # Changelog
 
-## 0.7.0 (unreleased draft, Tab Cast for Mac): Chromecasts without Google TV
+## 0.7.1 (unreleased, Tab Cast for Mac): updates itself
+
+Tab Cast for Mac only.
+
+1. **Check for Updates…** in the menu, and a check once a day: when a newer Tab Cast for Mac is on the GitHub releases
+   page, the menu starts with "Update to Tab Cast …". Install and Restart downloads it, puts it in place of the app
+   and opens it again. Permissions (screen recording, accessibility) stay, because the new app must be signed like
+   the one that runs. A download that doesn't match the release's SHA256SUMS, or an app signed by anyone else, is
+   not installed. A copy built without the signing certificate only opens the release page. Turn the daily check
+   off with `defaults write dk.pennico.tabcast.mac checkUpdates -bool NO`.
+2. `make dist` makes the release files as they are uploaded (`tab-cast-mac-<version>.zip`, `INSTALL-mac.txt`,
+   `SHA256SUMS`) and refuses an app signed ad hoc, which the updater of the released versions would not accept.
+
+## 0.7.0 (2026-12-16, Tab Cast for Mac): Chromecasts without Google TV
 
 Tab Cast for Mac only; the tablet and TV apps are unchanged. Tested on a Chromecast 2nd gen.
 

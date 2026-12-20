@@ -10,8 +10,8 @@ CFLAGS  = -O2 -Wall -Wextra -fobjc-arc $(ARCH) -Isrc -Icastcore
 LIBS    = -framework Foundation -framework AppKit -framework ScreenCaptureKit -framework VideoToolbox -framework MediaPlayer \
           -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreAudio \
           -framework ApplicationServices -framework IOKit -framework Security -framework AudioToolbox -framework Network
-SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/convert.m src/relay.m src/weblink.m src/link.c src/sendq.c
-HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h src/chromecast.h src/filecast.h src/convert.h src/relay.h src/weblink.h castcore/*.h
+SRCS    = src/app.m src/engine.m src/macos.m src/check.m src/chromecast.m src/filecast.m src/convert.m src/relay.m src/weblink.m src/update.m src/link.c src/sendq.c
+HDRS    = src/check.h src/engine.h src/macos.h src/link.h src/sendq.h src/chromecast.h src/filecast.h src/convert.h src/relay.h src/weblink.h src/update.h castcore/*.h
 # castcore: the Chromecast sender in plain C (castcore/README.md), built on its own (no ARC, its own warnings).
 CORE    = castcore/cc_json.c castcore/cc_proto.c castcore/cc_chan.c castcore/cc_discover.c castcore/cc_dev.c \
           castcore/cc_rtp.c castcore/cc_stream.c castcore/cc_fileserve.c castcore/cc_subs.c castcore/cc_avenc.c
@@ -50,19 +50,25 @@ test:
 	./build/test_sendq
 	$(CC) -O1 -g -Wall -Wextra -fobjc-arc -fsanitize=address,undefined -o build/test_relay tests/test_relay.m src/relay.m build/core/cc_fileserve.o -Icastcore -framework Foundation
 	./build/test_relay
+	$(CC) -O1 -g -Wall -Wextra -fobjc-arc -fsanitize=address,undefined -o build/test_update tests/test_update.m src/update.m -framework Foundation -framework Security
+	./build/test_update
 	$(MAKE) -C castcore test
 
 install: build/app.stamp
 	tools/mac-install.sh "$(APP)"
 
-# For another Mac (also an Intel one: the app is universal): the app zipped with its signature, plus the steps to open
-# it the first time (it isn't notarized, so macOS asks once). build/dist/
+# For another Mac (also an Intel one: the app is universal) and for a GitHub release: the app zipped with its
+# signature, the steps to open it the first time (it isn't notarized, so macOS asks once) and SHA256SUMS, named as the
+# release carries them (the updater, src/update.m, looks for tab-cast-mac-<version>.zip and its SHA256SUMS line).
+# Refuses an app signed ad hoc: the released versions only install an update signed with their certificate.
 VERSION := $(shell /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Info.plist)
 dist: build/app.stamp
 	@rm -rf build/dist && mkdir -p build/dist
 	codesign --verify --strict "$(APP)"
-	ditto -c -k --sequesterRsrc --keepParent "$(APP)" "build/dist/Tab Cast for Mac $(VERSION).zip"
-	cp packaging/INSTALL.txt "build/dist/Install Tab Cast for Mac.txt"
+	@codesign -d -r- "$(APP)" 2>&1 | grep -q 'certificate leaf' || { echo "dist: the app is signed ad hoc (no '$(SIGN_NAME)' certificate): not for a release" >&2; exit 1; }
+	ditto -c -k --sequesterRsrc --keepParent "$(APP)" "build/dist/tab-cast-mac-$(VERSION).zip"
+	cp packaging/INSTALL.txt build/dist/INSTALL-mac.txt
+	cd build/dist && shasum -a 256 "tab-cast-mac-$(VERSION).zip" > SHA256SUMS
 	@echo "build/dist: $$(ls build/dist | tr '\n' ' ')"
 
 clean:
