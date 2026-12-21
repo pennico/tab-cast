@@ -6,6 +6,7 @@ Tab Cast TV, or to a Chromecast without Google TV (then also films from the Mac 
 on Apple silicon and Intel Macs with macOS 13 or later.
 
 1. Unzip "Tab Cast for Mac ….zip" (double-click it) and drag "Tab Cast" into the Applications folder.
+   Or, with Homebrew: brew tap pennico/tab-cast https://github.com/pennico/tab-cast && brew install --cask tab-cast-mac
 
 2. Open it the first time:
    - Double-click "Tab Cast" in Applications. macOS says it can't check the app (it isn't from the App Store and

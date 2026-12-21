@@ -318,6 +318,19 @@ Limits:
 - macOS asks once whether Tab Cast may **accept incoming connections**: allow it, or the Chromecast can't fetch the
   film (Tab Cast says so when that happens).
 
+**Install with Homebrew.** This repository is also a Homebrew tap (`Casks/tab-cast-mac.rb`):
+
+```
+brew tap pennico/tab-cast https://github.com/pennico/tab-cast
+brew install --cask tab-cast-mac
+```
+
+The app is not notarized, so the first launch still needs System Settings › Privacy & Security › **Open Anyway**
+(once, as with the zip; Homebrew no longer skips that). The cask is marked `auto_updates`: the app updates itself,
+and `brew upgrade` leaves it alone unless you add `--greedy`. `brew uninstall --cask --zap tab-cast-mac` also removes
+its settings; the TV pairings stay in the login keychain (Keychain Access, "Tab Cast for Mac") and the Screen
+Recording and Accessibility permissions in System Settings.
+
 **Updates (0.7.1).** Tab Cast for Mac asks GitHub's API for this repository's releases once a day (and on Check for
 Updates…). The newest `tab-cast-mac-<version>.zip` in a published release (not a draft or pre-release) that also has
 a `SHA256SUMS` is the update (`mac/src/update.m`). Before it replaces the app, the zip must match its line in
