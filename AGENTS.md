@@ -79,8 +79,8 @@ THIRD_PARTY.md. Run it before a release that should ship newer lists; `RealLists
 with the three files of `make -C mac dist`: the updater in `mac/src/update.m` looks for `tab-cast-mac-<version>.zip`
 plus its `SHA256SUMS` line, signed with the same certificate as before; after `gh release create mac-v<version>`
 run `tools/mac-cask.sh <version>` to point the Homebrew cask `Casks/tab-cast-mac.rb` at it (it takes the hash from the
-release's own SHA256SUMS), then commit and push; check it on a Mac with `brew style --cask Casks/tab-cast-mac.rb` and
-`brew audit --cask --online pennico/tab-cast/tab-cast-mac` (audit takes the tap name, not a path; `--new` fails by
+release's own SHA256SUMS), then commit and push; check it on a Mac with `brew style --cask pennico/tab-cast/tab-cast-mac` and
+`brew audit --cask --online pennico/tab-cast/tab-cast-mac` (both take the tap name, not a path; `--new` fails by
 design: the app isn't notarized, the repo is small and the token ends in `mac`)). A release ships the **pair**
 (`tools/build.sh --pair`): tablet and TV versions move together. The link protocol must stay compatible one version
 back (the TV may update before the tablet): new message types are ignored by the old side, new kv keys are optional

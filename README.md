@@ -322,8 +322,11 @@ Limits:
 
 ```
 brew tap pennico/tab-cast https://github.com/pennico/tab-cast
-brew install --cask tab-cast-mac
+brew install --cask pennico/tab-cast/tab-cast-mac
 ```
+
+Use the full name: Homebrew loads a cask from a tap like this one only once you trust it, and installing it by its
+full name trusts this one cask (the short name works after that).
 
 The app is not notarized, so the first launch still needs System Settings › Privacy & Security › **Open Anyway**
 (once, as with the zip; Homebrew no longer skips that). The cask is marked `auto_updates`: the app updates itself,

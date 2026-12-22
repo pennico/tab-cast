@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Homebrew cask for Tab Cast for Mac. This repository is its own tap:
 #   brew tap pennico/tab-cast https://github.com/pennico/tab-cast
-#   brew install --cask tab-cast-mac
+#   brew install --cask pennico/tab-cast/tab-cast-mac
 # version and sha256 are rewritten by tools/mac-cask.sh after each Mac release.
 cask "tab-cast-mac" do
   version "0.7.1"
@@ -20,7 +20,7 @@ cask "tab-cast-mac" do
   end
 
   auto_updates true
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "Tab Cast.app"
 
@@ -28,7 +28,6 @@ cask "tab-cast-mac" do
     "~/Library/Caches/dk.pennico.tabcast.mac",
     "~/Library/HTTPStorages/dk.pennico.tabcast.mac",
     "~/Library/Preferences/dk.pennico.tabcast.mac.plist",
-    "~/Library/Saved Application State/dk.pennico.tabcast.mac.savedState",
   ]
 
   caveats <<~EOS

@@ -3,7 +3,7 @@
 ## Unreleased (Tab Cast for Mac)
 
 1. **Homebrew.** This repository is a tap with a cask for Tab Cast for Mac: `brew tap pennico/tab-cast
-   https://github.com/pennico/tab-cast`, then `brew install --cask tab-cast-mac` (0.7.1). The first launch still
+   https://github.com/pennico/tab-cast`, then `brew install --cask pennico/tab-cast/tab-cast-mac` (0.7.1). The first launch still
    needs Open Anyway once. `tools/mac-cask.sh <version>` points the cask at a new Mac release.
 
 ## 0.7.1 (2026-12-20, Tab Cast for Mac): updates itself
